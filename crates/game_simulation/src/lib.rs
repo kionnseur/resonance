@@ -1,36 +1,17 @@
-use engine_core::time::Tick;
+mod command;
+mod components;
+mod config;
+mod error;
+mod player;
+mod simulation;
+mod snapshot;
+mod systems;
 
-#[derive(Debug, Default)]
-pub struct GameSimulation {
-    tick: Tick,
-}
+pub use command::PlayerCommand;
 
-impl GameSimulation {
-    pub fn new() -> Self {
-        Self::default()
-    }
+pub use config::{DEFAULT_TICKS_PER_SECOND, MAX_PLAYERS, MIN_PLAYERS, SimulationConfig};
 
-    pub fn update(&mut self) {
-        self.tick.advance();
-    }
-
-    pub fn tick(&self) -> Tick {
-        self.tick
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn simulation_advances() {
-        let mut simulation = GameSimulation::new();
-
-        for _ in 0..60 {
-            simulation.update();
-        }
-
-        assert_eq!(simulation.tick().value(), 60);
-    }
-}
+pub use error::SimulationError;
+pub use player::{Player, PlayerId};
+pub use simulation::GameSimulation;
+pub use snapshot::{PlayerSnapshot, WorldSnapshot};

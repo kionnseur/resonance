@@ -16,7 +16,9 @@ fn main() {
 
     let game = ResonanceGame::new();
 
-    let runner = Runner::new(game, config);
+    let ticks_per_second = game.simulation_config().ticks_per_second();
+
+    let runner = Runner::with_tick_rate(game, config, ticks_per_second);
 
     runner.run();
 }

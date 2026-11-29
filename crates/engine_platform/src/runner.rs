@@ -39,6 +39,10 @@ pub struct Runner<A: Application> {
 
 impl<A: Application> Runner<A> {
     pub fn new(app: A, config: WindowConfig) -> Self {
+        Self::with_tick_rate(app, config, NonZeroU32::new(60).unwrap())
+    }
+
+    pub fn with_tick_rate(app: A, config: WindowConfig, ticks_per_second: NonZeroU32) -> Self {
         Self {
             app,
             config,
@@ -46,16 +50,16 @@ impl<A: Application> Runner<A> {
             window: None,
 
             clock: Clock::new(),
-            timestep: FixedTimeStep::new(NonZeroU32::new(60).unwrap()),
+            timestep: FixedTimeStep::new(ticks_per_second),
 
             frame_stats: FrameStats::default(),
             next_redraw: Instant::now(),
+
             input: InputState::default(),
             focused: false,
             applied_cursor_mode: None,
         }
     }
-
     pub fn run(mut self) {
         let event_loop = EventLoop::new().expect("Failed to create event loop");
 

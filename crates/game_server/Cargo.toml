@@ -4,4 +4,5 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+engine_core.workspace = true
 game_simulation.workspace = true
