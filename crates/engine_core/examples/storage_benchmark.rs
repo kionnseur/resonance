@@ -1,7 +1,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use engine_core::ecs::{ComponentStorage, SparseSet, World};
+use engine_core::educational_ecs::{ComponentStorage, SparseSet, World};
 use engine_core::spatial::Position;
 
 const ENTITY_COUNT: usize = 100_000;

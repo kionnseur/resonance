@@ -6,11 +6,11 @@ use crate::spatial::{Position, Velocity};
 pub fn movement_system(world: &mut World, dt: Duration) {
     let dt = dt.as_secs_f32();
 
-    world.for_each_mut::<Position, Velocity, _>(|_, position, velocity| {
+    for (position, velocity) in world.query_mut::<(&mut Position, &Velocity)>() {
         position.x += velocity.x * dt;
         position.y += velocity.y * dt;
         position.z += velocity.z * dt;
-    });
+    }
 }
 
 #[cfg(test)]
@@ -20,115 +20,93 @@ mod tests {
     #[test]
     fn movement_ignores_entities_without_velocity() {
         let mut world = World::new();
-        let entity = world.spawn();
 
         let position = Position {
             x: 5.0,
             y: 2.0,
             z: 3.0,
         };
-
-        world.insert(entity, position);
+        let entity = world.spawn((position,));
 
         movement_system(&mut world, Duration::from_secs(1));
 
-        assert_eq!(world.get::<Position>(entity), Some(&position));
+        assert_eq!(*world.get::<&Position>(entity).unwrap(), position);
     }
 
     #[test]
     fn movement_ignores_entities_without_position() {
         let mut world = World::new();
-        let entity = world.spawn();
-
-        world.insert(
-            entity,
-            Velocity {
-                x: 4.0,
-                y: 0.0,
-                z: 0.0,
-            },
-        );
+        let entity = world.spawn((Velocity {
+            x: 4.0,
+            y: 0.0,
+            z: 0.0,
+        },));
 
         movement_system(&mut world, Duration::from_secs(1));
 
-        assert!(world.is_alive(entity));
-        assert!(!world.has::<Position>(entity));
-        assert!(world.has::<Velocity>(entity));
+        assert!(world.contains(entity));
+        assert!(!world.satisfies::<&Position>(entity));
+        assert!(world.satisfies::<&Velocity>(entity));
     }
 
     #[test]
     fn zero_velocity_preserves_position() {
         let mut world = World::new();
-        let entity = world.spawn();
-
         let position = Position {
             x: 5.0,
             y: 2.0,
             z: 3.0,
         };
-
-        world.insert(entity, position);
-        world.insert(entity, Velocity::default());
+        let entity = world.spawn((position, Velocity::default()));
 
         movement_system(&mut world, Duration::from_secs(1));
 
-        assert_eq!(world.get::<Position>(entity), Some(&position));
+        assert_eq!(*world.get::<&Position>(entity).unwrap(), position);
     }
 
     #[test]
     fn zero_delta_preserves_position() {
         let mut world = World::new();
-        let entity = world.spawn();
 
         let position = Position {
             x: 5.0,
             y: 2.0,
             z: 3.0,
         };
-
-        world.insert(entity, position);
-
-        world.insert(
-            entity,
-            Velocity {
-                x: 4.0,
-                y: 2.0,
-                z: 1.0,
-            },
-        );
-
+        let velocity = Velocity {
+            x: 4.0,
+            y: 2.0,
+            z: 1.0,
+        };
+        let entity = world.spawn((position, velocity));
         movement_system(&mut world, Duration::ZERO);
 
-        assert_eq!(world.get::<Position>(entity), Some(&position));
+        assert_eq!(*world.get::<&Position>(entity).unwrap(), position);
     }
 
     #[test]
     fn movement_accumulates_over_ticks() {
         let mut world = World::new();
-        let entity = world.spawn();
-
-        world.insert(entity, Position::default());
-
-        world.insert(
-            entity,
+        let entity = world.spawn((
+            Position::default(),
             Velocity {
                 x: 4.0,
                 y: 0.0,
                 z: 0.0,
             },
-        );
+        ));
 
         for _ in 0..4 {
             movement_system(&mut world, Duration::from_millis(250));
         }
 
         assert_eq!(
-            world.get::<Position>(entity),
-            Some(&Position {
+            *world.get::<&Position>(entity).unwrap(),
+            Position {
                 x: 4.0,
                 y: 0.0,
                 z: 0.0,
-            })
+            }
         );
     }
 }

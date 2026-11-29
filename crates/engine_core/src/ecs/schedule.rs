@@ -49,13 +49,13 @@ mod tests {
     // ==========================
 
     fn first_system(world: &mut World, _dt: Duration) {
-        for (_, log) in world.query_mut::<ExecutionLog>() {
+        for log in world.query_mut::<&mut ExecutionLog>() {
             log.0.push(1);
         }
     }
 
     fn second_system(world: &mut World, _dt: Duration) {
-        for (_, log) in world.query_mut::<ExecutionLog>() {
+        for log in world.query_mut::<&mut ExecutionLog>() {
             log.0.push(2);
         }
     }
@@ -69,12 +69,10 @@ mod tests {
         let mut world = World::new();
         let mut schedule = Schedule::new();
 
-        let entity = world.spawn();
-
-        world.insert(entity, 0i32);
+        let entity = world.spawn((0i32,));
 
         schedule.add_system(|world, _dt| {
-            for (_, counter) in world.query_mut::<i32>() {
+            for counter in world.query_mut::<&mut i32>() {
                 *counter += 1;
             }
         });
@@ -83,26 +81,22 @@ mod tests {
             schedule.run(&mut world, Duration::from_secs(1));
         }
 
-        assert_eq!(world.get::<i32>(entity), Some(&5));
+        assert_eq!(*world.get::<&i32>(entity).unwrap(), 5);
     }
 
     #[test]
     fn schedule_runs_systems_in_order() {
         let mut world = World::new();
         let mut schedule = Schedule::new();
-
-        let entity = world.spawn();
-
-        world.insert(entity, ExecutionLog::default());
-
+        let entity = world.spawn((ExecutionLog::default(),));
         schedule.add_system(first_system);
         schedule.add_system(second_system);
 
         schedule.run(&mut world, Duration::from_secs(1));
 
         assert_eq!(
-            world.get::<ExecutionLog>(entity),
-            Some(&ExecutionLog(vec![1, 2]))
+            *world.get::<&ExecutionLog>(entity).unwrap(),
+            ExecutionLog(vec![1, 2])
         );
     }
 
@@ -111,9 +105,7 @@ mod tests {
         let mut world = World::new();
         let mut schedule = Schedule::new();
 
-        let entity = world.spawn();
-
-        world.insert(entity, ExecutionLog::default());
+        let entity = world.spawn((ExecutionLog::default(),));
 
         schedule.add_system(second_system);
         schedule.add_system(first_system);
@@ -121,8 +113,8 @@ mod tests {
         schedule.run(&mut world, Duration::from_secs(1));
 
         assert_eq!(
-            world.get::<ExecutionLog>(entity),
-            Some(&ExecutionLog(vec![2, 1]))
+            *world.get::<&ExecutionLog>(entity).unwrap(),
+            ExecutionLog(vec![2, 1])
         );
     }
 }
