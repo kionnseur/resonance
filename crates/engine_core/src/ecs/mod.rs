@@ -1,5 +1,6 @@
 mod component;
 mod entity;
+mod erased_storage;
 mod storage;
 mod world;
 
