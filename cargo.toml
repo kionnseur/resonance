@@ -4,6 +4,7 @@ resolver = "3"
 members = [
     "crates/engine_core",
     "crates/engine_platform",
+    "crates/engine_renderer",
     "crates/game_simulation",
     "crates/game_client",
     "crates/game_server",
@@ -16,6 +17,8 @@ edition = "2024"
 [workspace.dependencies]
 engine_core = { path = "crates/engine_core" }
 engine_platform = { path = "crates/engine_platform" }
+engine_renderer = { path = "crates/engine_renderer" }
 game_simulation = { path = "crates/game_simulation" }
 
 winit = "0.30"
+pollster = "1.0.3"

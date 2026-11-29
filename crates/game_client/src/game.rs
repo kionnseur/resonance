@@ -1,3 +1,8 @@
+use engine_renderer::{RenderOutcome, Renderer};
+use std::sync::Arc;
+use std::time::Instant;
+
+use engine_platform::Window;
 use std::time::Duration;
 
 use engine_core::input::{ActionMap, InputState};
@@ -16,11 +21,13 @@ pub struct ResonanceGame {
     simulation: GameSimulation,
     local_player: PlayerId,
 
+    renderer: Option<Renderer>,
     actions: ActionMap<GameAction>,
     input_context: InputContext,
 
     camera_yaw: f64,
     camera_pitch: f64,
+    last_render_report: Instant,
 }
 
 impl ResonanceGame {
@@ -35,12 +42,13 @@ impl ResonanceGame {
         Self {
             simulation,
             local_player,
-
+            renderer: None,
             actions: default_bindings(),
             input_context: InputContext::default(),
 
             camera_yaw: 0.0,
             camera_pitch: 0.0,
+            last_render_report: Instant::now(),
         }
     }
 
@@ -139,6 +147,47 @@ impl ResonanceGame {
     pub fn simulation_config(&self) -> &game_simulation::SimulationConfig {
         self.simulation.config()
     }
+    fn report_render_stats(&mut self) {
+        let elapsed = self.last_render_report.elapsed();
+
+        if elapsed < Duration::from_secs(5) {
+            return;
+        }
+
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+
+        let stats = renderer.stats();
+
+        let presentation_fps = stats.presented() as f64 / elapsed.as_secs_f64();
+
+        let average_ms = stats
+            .average_render_time()
+            .map(|duration| duration.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+
+        println!(
+            "[Renderer] {:.1} submitted FPS | \
+         {:.3} ms/call | \
+         {} attempts | \
+         {} skipped | \
+         {} reconfigured | \
+         {} recreated | \
+         {} failed",
+            presentation_fps,
+            average_ms,
+            stats.attempts(),
+            stats.skipped(),
+            stats.reconfigured(),
+            stats.recreated(),
+            stats.failed(),
+        );
+
+        renderer.reset_stats();
+
+        self.last_render_report = Instant::now();
+    }
 }
 
 impl Application for ResonanceGame {
@@ -163,15 +212,46 @@ impl Application for ResonanceGame {
     }
 
     fn on_render(&mut self, _alpha: f64) {
-        // Future renderer
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+
+        let clear_color = match self.input_context {
+            InputContext::Exploration => [0.015, 0.04, 0.08, 1.0],
+
+            InputContext::Phone => [0.09, 0.015, 0.045, 1.0],
+        };
+
+        match renderer.render(clear_color) {
+            Ok(RenderOutcome::Presented)
+            | Ok(RenderOutcome::PresentedAndReconfigured)
+            | Ok(RenderOutcome::Skipped)
+            | Ok(RenderOutcome::Reconfigured) => {}
+
+            Ok(RenderOutcome::SurfaceRecreated) => {
+                println!("[Renderer] Surface recreated");
+            }
+
+            Err(error) => {
+                eprintln!("[Renderer] {error}");
+                eprintln!("[Renderer] Rendering disabled");
+
+                self.renderer = None;
+                return;
+            }
+        }
+
+        self.report_render_stats();
     }
 
     fn on_resize(&mut self, width: u32, height: u32) {
-        println!("[Game] Window resized: {}x{}", width, height);
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.resize(width, height);
+        }
     }
-
     fn on_shutdown(&mut self) {
         println!("[Game] Resonance stopped");
+        self.renderer = None;
     }
 
     fn cursor_mode(&self) -> CursorMode {
@@ -179,6 +259,18 @@ impl Application for ResonanceGame {
             InputContext::Exploration => CursorMode::Captured,
             InputContext::Phone => CursorMode::Free,
         }
+    }
+    fn on_window_created(&mut self, window: Arc<Window>) {
+        println!("[Client] Initializing renderer");
+
+        let renderer =
+            pollster::block_on(Renderer::new(window)).expect("Failed to initialize renderer");
+
+        renderer.print_info();
+
+        self.renderer = Some(renderer);
+        self.last_render_report = Instant::now();
+        println!("[Client] Renderer initialized");
     }
 }
 

@@ -1,7 +1,8 @@
-use engine_core::input::InputState;
-use std::time::Duration;
-
 use crate::CursorMode;
+use engine_core::input::InputState;
+use std::sync::Arc;
+use std::time::Duration;
+use winit::window::Window;
 
 pub trait Application {
     fn on_start(&mut self) {}
@@ -17,4 +18,5 @@ pub trait Application {
     fn cursor_mode(&self) -> CursorMode {
         CursorMode::Free
     }
+    fn on_window_created(&mut self, _window: Arc<Window>) {}
 }

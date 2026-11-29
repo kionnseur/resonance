@@ -6,4 +6,6 @@ edition.workspace = true
 [dependencies]
 engine_core.workspace = true
 engine_platform.workspace = true
+engine_renderer.workspace = true
 game_simulation.workspace = true
+pollster.workspace = true

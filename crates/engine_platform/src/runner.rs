@@ -1,10 +1,10 @@
-use engine_core::input::InputState;
-use std::num::NonZeroU32;
-use std::time::{Duration, Instant};
-
 use crate::input_mapping::map_key;
 use crate::input_mapping::map_mouse_button;
+use engine_core::input::InputState;
 use engine_core::time::{Clock, FixedTimeStep, FrameStats};
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use winit::event::{DeviceEvent, DeviceId, MouseScrollDelta};
 use winit::{
     application::ApplicationHandler,
@@ -24,8 +24,7 @@ pub struct Runner<A: Application> {
     app: A,
     config: WindowConfig,
 
-    window: Option<Window>,
-
+    window: Option<Arc<Window>>,
     clock: Clock,
     timestep: FixedTimeStep,
 
@@ -164,9 +163,13 @@ impl<A: Application> ApplicationHandler for Runner<A> {
             .create_window(attributes)
             .expect("Failed to create window");
 
+        let window = Arc::new(window);
+
         let size = window.inner_size();
 
-        self.window = Some(window);
+        self.window = Some(Arc::clone(&window));
+
+        self.app.on_window_created(window);
 
         self.app.on_start();
         self.app.on_resize(size.width, size.height);
@@ -183,7 +186,7 @@ impl<A: Application> ApplicationHandler for Runner<A> {
         window_id: WindowId,
         event: WindowEvent,
     ) {
-        if self.window.as_ref().map(Window::id) != Some(window_id) {
+        if self.window.as_deref().map(Window::id) != Some(window_id) {
             return;
         }
 

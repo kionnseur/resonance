@@ -1,0 +1,8 @@
+[package]
+name = "engine_renderer"
+edition = "2024"
+version.workspace = true
+
+[dependencies]
+wgpu = "30.0.2"
+winit.workspace = true
