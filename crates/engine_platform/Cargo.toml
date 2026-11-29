@@ -1,0 +1,8 @@
+[package]
+name = "engine_platform"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+engine_core.workspace = true
+winit.workspace = true

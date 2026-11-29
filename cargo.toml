@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+
+members = [
+    "crates/engine_core",
+    "crates/engine_platform",
+    "crates/game_simulation",
+    "crates/game_client",
+    "crates/game_server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+engine_core = { path = "crates/engine_core" }
+engine_platform = { path = "crates/engine_platform" }
+game_simulation = { path = "crates/game_simulation" }
+
+winit = "0.30"

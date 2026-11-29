@@ -1,0 +1,9 @@
+[package]
+name = "game_client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+engine_core.workspace = true
+engine_platform.workspace = true
+game_simulation.workspace = true
