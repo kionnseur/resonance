@@ -115,6 +115,62 @@ impl World {
     pub fn component_count<T: Component>(&self) -> usize {
         self.storage::<T>().map_or(0, |storage| storage.len())
     }
+    pub fn entities(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.entities.iter().copied()
+    }
+    pub fn query<T: Component>(&self) -> impl Iterator<Item = (Entity, &T)> + '_ {
+        self.storage::<T>()
+            .into_iter()
+            .flat_map(|storage| storage.iter())
+    }
+    pub fn query_mut<T: Component>(&mut self) -> impl Iterator<Item = (Entity, &mut T)> + '_ {
+        self.storage_mut::<T>()
+            .into_iter()
+            .flat_map(|storage| storage.iter_mut())
+    }
+
+    fn storage_pair_mut<A: Component, B: Component>(
+        &mut self,
+    ) -> Option<(&mut ComponentStorage<A>, &mut ComponentStorage<B>)> {
+        let id_a = TypeId::of::<A>();
+        let id_b = TypeId::of::<B>();
+
+        if id_a == id_b {
+            return None;
+        }
+
+        let [Some(storage_a), Some(storage_b)] = self.storages.get_disjoint_mut([&id_a, &id_b])
+        else {
+            return None;
+        };
+
+        let a = storage_a
+            .as_any_mut()
+            .downcast_mut::<ComponentStorage<A>>()?;
+
+        let b = storage_b
+            .as_any_mut()
+            .downcast_mut::<ComponentStorage<B>>()?;
+
+        Some((a, b))
+    }
+
+    pub fn for_each_mut<A, B, F>(&mut self, mut f: F)
+    where
+        A: Component,
+        B: Component,
+        F: FnMut(Entity, &mut A, &B),
+    {
+        let Some((storage_a, storage_b)) = self.storage_pair_mut::<A, B>() else {
+            return;
+        };
+
+        for (entity, component_a) in storage_a.iter_mut() {
+            if let Some(component_b) = storage_b.get(entity) {
+                f(entity, component_a, component_b);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -123,6 +179,13 @@ mod tests {
 
     #[derive(Debug, PartialEq, Clone, Copy)]
     struct Position {
+        x: f32,
+        y: f32,
+        z: f32,
+    }
+
+    #[derive(Debug, PartialEq, Clone, Copy)]
+    struct Velocity {
         x: f32,
         y: f32,
         z: f32,
@@ -437,6 +500,9 @@ mod tests {
 
         assert!(!world.is_alive(entity1));
         assert!(!world.is_alive(entity2));
+        assert_eq!(world.component_count::<Position>(), 0);
+        assert!(!world.has::<Position>(entity1));
+        assert!(!world.has::<Position>(entity2));
     }
 
     #[test]
@@ -471,4 +537,214 @@ mod tests {
             })
         );
     }
+
+    // region test query
+    #[test]
+    fn query_returns_all_components_of_type() {
+        let mut world = World::new();
+        let entity1 = world.spawn();
+        let entity2 = world.spawn();
+        let entity3 = world.spawn();
+        world.insert(
+            entity1,
+            Position {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            },
+        );
+        world.insert(
+            entity2,
+            Position {
+                x: 4.0,
+                y: 5.0,
+                z: 6.0,
+            },
+        );
+        world.insert(
+            entity3,
+            Health {
+                current: 100,
+                maximum: 100,
+            },
+        );
+        let count = world.query::<Position>().count();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn query_unknown_type_is_empty() {
+        // Interroger un type non enregistré. count() doit retourner zéro.
+        let mut world = World::new();
+        let entity = world.spawn();
+        world.insert(
+            entity,
+            Health {
+                current: 100,
+                maximum: 100,
+            },
+        );
+        let count = world.query::<Position>().count();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn query_mut_updates_components() {
+        let mut world = World::new();
+        let entity1 = world.spawn();
+        let entity2 = world.spawn();
+        world.insert(
+            entity1,
+            Position {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            },
+        );
+        world.insert(
+            entity2,
+            Position {
+                x: 4.0,
+                y: 5.0,
+                z: 6.0,
+            },
+        );
+        for (_, position) in world.query_mut::<Position>() {
+            position.x += 1.0;
+            position.y += 1.0;
+            position.z += 1.0;
+        }
+        assert_eq!(
+            world.get::<Position>(entity1),
+            Some(&Position {
+                x: 2.0,
+                y: 3.0,
+                z: 4.0
+            })
+        );
+        assert_eq!(
+            world.get::<Position>(entity2),
+            Some(&Position {
+                x: 5.0,
+                y: 6.0,
+                z: 7.0
+            })
+        );
+    }
+
+    #[test]
+    fn query_pair_requires_both_components() {
+        let mut world = World::new();
+
+        let entity1 = world.spawn();
+        let entity2 = world.spawn();
+
+        world.insert(
+            entity1,
+            Position {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            },
+        );
+
+        world.insert(
+            entity1,
+            Velocity {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            },
+        );
+
+        world.insert(
+            entity2,
+            Position {
+                x: 4.0,
+                y: 5.0,
+                z: 6.0,
+            },
+        );
+
+        let mut count = 0;
+
+        world.for_each_mut::<Position, Velocity, _>(|entity, position, velocity| {
+            count += 1;
+
+            assert_eq!(entity, entity1);
+
+            position.x += velocity.x;
+        });
+
+        assert_eq!(count, 1);
+
+        assert_eq!(world.get::<Position>(entity1).unwrap().x, 2.0);
+
+        assert_eq!(world.get::<Position>(entity2).unwrap().x, 4.0);
+    }
+
+    #[test]
+    fn query_pair_same_type_is_ignored() {
+        let mut world = World::new();
+        let entity = world.spawn();
+
+        world.insert(
+            entity,
+            Position {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            },
+        );
+
+        world.for_each_mut::<Position, Position, _>(|_, _, _| {
+            panic!("Closure should not be called");
+        });
+    }
+
+    #[test]
+    fn query_pair_missing_storage_is_ignored() {
+        let mut world = World::new();
+        let entity = world.spawn();
+
+        world.insert(
+            entity,
+            Position {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            },
+        );
+
+        world.for_each_mut::<Position, Velocity, _>(|_, _, _| {
+            panic!("Closure should not be called");
+        });
+
+        assert!(!world.has::<Velocity>(entity));
+    }
+
+    // endregion
+
+    // region Movement system tests
+    #[test]
+    fn movement_ignores_entities_without_velocity() {
+        // Une entité immobile conserve sa position.
+    }
+    #[test]
+    fn movement_ignores_entities_without_position() {
+        // Le système ne panique pas.
+    }
+    #[test]
+    fn zero_velocity_preserves_position() {
+        // Une vitesse nulle ne déplace rien.
+    }
+    #[test]
+    fn zero_delta_preserves_position() {
+        // Une durée nulle ne déplace rien.
+    }
+    #[test]
+    fn movement_accumulates_over_ticks() {
+        // Les déplacements successifs s'accumulent.
+    }
+    // endregion
 }

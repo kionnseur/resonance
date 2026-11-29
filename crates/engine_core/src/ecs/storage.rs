@@ -45,6 +45,18 @@ impl<T: Component> ComponentStorage<T> {
     pub fn clear(&mut self) {
         self.components.clear();
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = (Entity, &T)> + '_ {
+        self.components
+            .iter()
+            .map(|(&entity, component)| (entity, component))
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (Entity, &mut T)> + '_ {
+        self.components
+            .iter_mut()
+            .map(|(&entity, component)| (entity, component))
+    }
 }
 
 impl<T: Component> Default for ComponentStorage<T> {
