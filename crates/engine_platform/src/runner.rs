@@ -1,17 +1,24 @@
+use engine_core::input::InputState;
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
+use crate::input_mapping::map_key;
+use crate::input_mapping::map_mouse_button;
 use engine_core::time::{Clock, FixedTimeStep, FrameStats};
-
+use winit::event::{DeviceEvent, DeviceId, MouseScrollDelta};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
+    event::ElementState,
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    keyboard::PhysicalKey,
     window::{Window, WindowId},
 };
 
+use crate::CursorMode;
 use crate::{application::Application, config::WindowConfig};
+use winit::window::CursorGrabMode;
 
 pub struct Runner<A: Application> {
     app: A,
@@ -24,6 +31,10 @@ pub struct Runner<A: Application> {
 
     frame_stats: FrameStats,
     next_redraw: Instant,
+
+    input: InputState,
+    focused: bool,
+    applied_cursor_mode: Option<CursorMode>,
 }
 
 impl<A: Application> Runner<A> {
@@ -39,6 +50,9 @@ impl<A: Application> Runner<A> {
 
             frame_stats: FrameStats::default(),
             next_redraw: Instant::now(),
+            input: InputState::default(),
+            focused: false,
+            applied_cursor_mode: None,
         }
     }
 
@@ -48,6 +62,86 @@ impl<A: Application> Runner<A> {
         event_loop.set_control_flow(ControlFlow::Wait);
 
         event_loop.run_app(&mut self).expect("Application error");
+    }
+
+    fn update_frame(&mut self) {
+        let delta = self.clock.update();
+
+        self.timestep
+            .accumulate(delta.min(Duration::from_millis(250)));
+
+        let mut steps = 0;
+
+        while steps < 8 && self.timestep.consume_step() {
+            self.app.on_fixed_update(self.timestep.step(), &self.input);
+
+            self.input.clear_transitions();
+
+            steps += 1;
+        }
+        self.update_cursor_mode();
+
+        let alpha = self.timestep.alpha().clamp(0.0, 1.0);
+        self.app.on_render(alpha);
+
+        self.update_fps(delta);
+    }
+
+    fn update_fps(&mut self, delta: Duration) {
+        self.frame_stats.update(delta);
+
+        if self.frame_stats.elapsed() >= Duration::from_secs(1) {
+            if let Some(fps) = self.frame_stats.fps()
+                && let Some(window) = &self.window
+            {
+                window.set_title(&format!("{} | {:.0} FPS", self.config.title, fps,));
+            }
+
+            self.frame_stats.reset();
+        }
+    }
+
+    fn update_cursor_mode(&mut self) {
+        let desired_mode = if self.focused {
+            self.app.cursor_mode()
+        } else {
+            CursorMode::Free
+        };
+
+        if self.applied_cursor_mode == Some(desired_mode) {
+            return;
+        }
+
+        let Some(window) = &self.window else {
+            return;
+        };
+
+        let result = match desired_mode {
+            CursorMode::Free => {
+                window.set_cursor_visible(true);
+                window.set_cursor_grab(CursorGrabMode::None)
+            }
+
+            CursorMode::Captured => {
+                let result = window
+                    .set_cursor_grab(CursorGrabMode::Confined)
+                    .or_else(|_| window.set_cursor_grab(CursorGrabMode::Locked));
+
+                window.set_cursor_visible(result.is_err());
+
+                result
+            }
+        };
+
+        match result {
+            Ok(()) => {
+                self.applied_cursor_mode = Some(desired_mode);
+            }
+
+            Err(error) => {
+                eprintln!("[Engine] Cursor mode error: {error}");
+            }
+        }
     }
 }
 
@@ -102,6 +196,75 @@ impl<A: Application> ApplicationHandler for Runner<A> {
                 self.update_frame();
             }
 
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
+                if is_synthetic {
+                    return;
+                }
+
+                if let PhysicalKey::Code(code) = event.physical_key
+                    && let Some(key) = map_key(code)
+                {
+                    match event.state {
+                        ElementState::Pressed => {
+                            self.input.press(key);
+                        }
+
+                        ElementState::Released => {
+                            self.input.release(key);
+                        }
+                    }
+                }
+            }
+
+            WindowEvent::CursorMoved { position, .. } => {
+                self.input
+                    .mouse_mut()
+                    .set_cursor_position(position.x, position.y);
+            }
+
+            WindowEvent::CursorLeft { .. } => {
+                self.input.mouse_mut().clear_cursor_position();
+            }
+
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = map_mouse_button(button);
+
+                match state {
+                    ElementState::Pressed => {
+                        self.input.mouse_mut().press(button);
+                    }
+                    ElementState::Released => {
+                        self.input.mouse_mut().release(button);
+                    }
+                }
+            }
+
+            WindowEvent::MouseWheel { delta, .. } => match delta {
+                MouseScrollDelta::LineDelta(x, y) => {
+                    self.input
+                        .mouse_mut()
+                        .add_scroll_lines(f64::from(x), f64::from(y));
+                }
+                MouseScrollDelta::PixelDelta(position) => {
+                    self.input
+                        .mouse_mut()
+                        .add_scroll_pixels(position.x, position.y);
+                }
+            },
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+
+                if !focused {
+                    self.input.clear_all();
+                }
+
+                self.applied_cursor_mode = None;
+                self.update_cursor_mode();
+            }
             _ => {}
         }
     }
@@ -123,41 +286,19 @@ impl<A: Application> ApplicationHandler for Runner<A> {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.app.on_shutdown();
     }
-}
 
-impl<A: Application> Runner<A> {
-    fn update_frame(&mut self) {
-        let delta = self.clock.update();
-
-        self.timestep
-            .accumulate(delta.min(Duration::from_millis(250)));
-
-        let mut steps = 0;
-
-        while steps < 8 && self.timestep.consume_step() {
-            self.app.on_fixed_update(self.timestep.step());
-
-            steps += 1;
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if !self.focused {
+            return;
         }
 
-        let alpha = self.timestep.alpha().clamp(0.0, 1.0);
-
-        self.app.on_render(alpha);
-
-        self.update_fps(delta);
-    }
-
-    fn update_fps(&mut self, delta: Duration) {
-        self.frame_stats.update(delta);
-
-        if self.frame_stats.elapsed() >= Duration::from_secs(1) {
-            if let Some(fps) = self.frame_stats.fps()
-                && let Some(window) = &self.window
-            {
-                window.set_title(&format!("{} | {:.0} FPS", self.config.title, fps,));
-            }
-
-            self.frame_stats.reset();
+        if let DeviceEvent::MouseMotion { delta } = event {
+            self.input.mouse_mut().add_motion(delta.0, delta.1);
         }
     }
 }

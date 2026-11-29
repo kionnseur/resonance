@@ -16,3 +16,10 @@ impl Default for WindowConfig {
         }
     }
 }
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum CursorMode {
+    #[default]
+    Free,
+    Captured,
+}
