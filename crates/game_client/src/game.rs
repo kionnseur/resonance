@@ -5,11 +5,11 @@ use std::time::Instant;
 use engine_platform::Window;
 use std::time::Duration;
 
-use engine_core::input::{ActionMap, InputState};
 use engine_core::spatial::Position;
 
 use engine_platform::{Application, CursorMode};
 
+use engine_core::input::{ActionMap, InputState, Key};
 use game_simulation::{GameSimulation, PlayerCommand, PlayerId, PlayerSnapshot};
 
 use crate::{
@@ -87,25 +87,67 @@ impl ResonanceGame {
         }
     }
 
-    fn update_camera(&mut self, input: &InputState) {
+    fn update_camera(&mut self, dt: Duration, input: &InputState) {
         if self.input_context != InputContext::Exploration {
             return;
         }
 
+        // Reset the development camera.
+        if input.just_pressed(Key::Tab) {
+            self.camera_yaw = 0.0;
+            self.camera_pitch = 0.0;
+
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.reset_camera();
+            }
+
+            return;
+        }
+
+        // Mouse orientation.
         let (dx, dy) = input.mouse().motion_delta();
+
         let sensitivity = 0.15;
 
         self.camera_yaw += dx * sensitivity;
         self.camera_pitch -= dy * sensitivity;
 
         self.camera_yaw = self.camera_yaw.rem_euclid(360.0);
+
         self.camera_pitch = self.camera_pitch.clamp(-89.0, 89.0);
 
-        if dx != 0.0 || dy != 0.0 {
-            println!(
-                "Camera | yaw: {:.2} | pitch: {:.2}",
-                self.camera_yaw, self.camera_pitch,
+        // Keyboard movement.
+        let axis = |positive, negative| {
+            let positive = if input.pressed(positive) { 1.0 } else { 0.0 };
+
+            let negative = if input.pressed(negative) { 1.0 } else { 0.0 };
+
+            positive - negative
+        };
+
+        let right = axis(Key::ArrowRight, Key::ArrowLeft);
+
+        let up = axis(Key::Space, Key::ControlLeft);
+
+        let forward = axis(Key::ArrowUp, Key::ArrowDown);
+
+        // Movement speed in units per second.
+        let speed = if input.pressed(Key::ShiftLeft) {
+            6.0
+        } else {
+            2.0
+        };
+
+        let distance = speed * dt.as_secs_f32();
+
+        // Send the local camera commands.
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_camera_orientation(
+                self.camera_yaw.to_radians() as f32,
+                self.camera_pitch.to_radians() as f32,
             );
+
+            renderer.move_camera([right, up, forward], distance);
         }
     }
 
@@ -204,8 +246,7 @@ impl Application for ResonanceGame {
             .apply_command(self.local_player, command)
             .expect("Failed to apply local player command");
 
-        self.update_camera(input);
-
+        self.update_camera(dt, input);
         self.simulation.update(dt);
 
         self.log_simulation_state();

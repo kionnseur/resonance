@@ -18,21 +18,12 @@ impl TransformUniform {
 
 pub(crate) struct TransformBinding {
     buffer: wgpu::Buffer,
-    layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
 }
 
 impl TransformBinding {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let uniform = TransformUniform::new(Mat4::IDENTITY);
-
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Transform Uniform Buffer"),
-            contents: bytemuck::bytes_of(&uniform),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    pub(crate) fn create_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Transform Bind Group Layout"),
 
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -42,6 +33,7 @@ impl TransformBinding {
 
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
+
                     has_dynamic_offset: false,
 
                     min_binding_size: wgpu::BufferSize::new(
@@ -51,27 +43,33 @@ impl TransformBinding {
 
                 count: None,
             }],
+        })
+    }
+
+    pub(crate) fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Self {
+        let uniform = TransformUniform::new(Mat4::IDENTITY);
+
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Transform Uniform Buffer"),
+
+            contents: bytemuck::bytes_of(&uniform),
+
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Transform Bind Group"),
-            layout: &layout,
+
+            layout,
 
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
+
                 resource: buffer.as_entire_binding(),
             }],
         });
 
-        Self {
-            buffer,
-            layout,
-            bind_group,
-        }
-    }
-
-    pub(crate) fn layout(&self) -> &wgpu::BindGroupLayout {
-        &self.layout
+        Self { buffer, bind_group }
     }
 
     pub(crate) fn bind_group(&self) -> &wgpu::BindGroup {

@@ -2,13 +2,13 @@ use std::borrow::Cow;
 
 use wgpu::{Device, ShaderModule, ShaderModuleDescriptor, ShaderSource};
 
-pub(crate) const TRIANGLE_SHADER_SOURCE: &str = include_str!("shaders/mesh.wgsl");
+pub(crate) const MESH_SHADER_SOURCE: &str = include_str!("shaders/mesh.wgsl");
 
-pub(crate) fn create_triangle_shader(device: &Device) -> ShaderModule {
+pub(crate) fn create_mesh_shader(device: &Device) -> ShaderModule {
     device.create_shader_module(ShaderModuleDescriptor {
-        label: Some("Resonance Triangle Shader"),
+        label: Some("Resonance Mesh Shader"),
 
-        source: ShaderSource::Wgsl(Cow::Borrowed(TRIANGLE_SHADER_SOURCE)),
+        source: ShaderSource::Wgsl(Cow::Borrowed(MESH_SHADER_SOURCE)),
     })
 }
 
@@ -20,25 +20,25 @@ mod tests {
     use naga::front::wgsl;
     use naga::valid::{Capabilities, ValidationFlags, Validator};
 
-    fn parse_triangle_shader() -> naga::Module {
-        wgsl::parse_str(TRIANGLE_SHADER_SOURCE)
-            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(TRIANGLE_SHADER_SOURCE,),))
+    fn parse_mesh_shader() -> naga::Module {
+        wgsl::parse_str(MESH_SHADER_SOURCE)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(MESH_SHADER_SOURCE,),))
     }
 
     #[test]
-    fn triangle_shader_is_valid_wgsl() {
-        let module = parse_triangle_shader();
+    fn mesh_shader_is_valid_wgsl() {
+        let module = parse_mesh_shader();
 
         let mut validator = Validator::new(ValidationFlags::all(), Capabilities::default());
 
         validator
             .validate(&module)
-            .expect("Triangle shader validation failed");
+            .expect("Mesh shader validation failed");
     }
 
     #[test]
-    fn triangle_shader_has_vertex_entry_point() {
-        let module = parse_triangle_shader();
+    fn mesh_shader_has_vertex_entry_point() {
+        let module = parse_mesh_shader();
 
         assert!(
             module
@@ -49,8 +49,8 @@ mod tests {
     }
 
     #[test]
-    fn triangle_shader_has_fragment_entry_point() {
-        let module = parse_triangle_shader();
+    fn mesh_shader_has_fragment_entry_point() {
+        let module = parse_mesh_shader();
 
         assert!(
             module
@@ -62,7 +62,7 @@ mod tests {
 
     #[test]
     fn vertex_shader_outputs_a_position() {
-        let module = parse_triangle_shader();
+        let module = parse_mesh_shader();
 
         let entry = module
             .entry_points
@@ -90,7 +90,7 @@ mod tests {
 
     #[test]
     fn vertex_shader_outputs_color_at_location_zero() {
-        let module = parse_triangle_shader();
+        let module = parse_mesh_shader();
 
         let entry = module
             .entry_points
@@ -119,7 +119,7 @@ mod tests {
 
     #[test]
     fn fragment_shader_uses_color_interface() {
-        let module = parse_triangle_shader();
+        let module = parse_mesh_shader();
 
         let entry = module
             .entry_points
@@ -157,7 +157,7 @@ mod tests {
     }
     #[test]
     fn vertex_shader_has_position_and_color_inputs() {
-        let module = parse_triangle_shader();
+        let module = parse_mesh_shader();
 
         let entry = module
             .entry_points
@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn shader_has_transform_uniform_binding() {
-        let module = parse_triangle_shader();
+        let module = parse_mesh_shader();
 
         let uniform = module
             .global_variables

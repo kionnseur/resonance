@@ -1,8 +1,12 @@
+mod camera;
+mod demo_scene;
+mod depth;
 mod error;
 mod geometry;
 mod mesh;
 mod outcome;
 mod pipeline;
+mod render_object;
 mod renderer;
 mod shader;
 mod stats;

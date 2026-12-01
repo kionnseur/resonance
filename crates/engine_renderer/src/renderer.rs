@@ -1,10 +1,13 @@
-use crate::geometry::{QUAD_INDICES, QUAD_VERTICES};
-use crate::transform::demo_transform;
+use crate::camera::Camera;
+use crate::demo_scene::create_demo_scene;
+use crate::depth::DepthBuffer;
+use crate::geometry::{CUBE_INDICES, CUBE_VERTICES};
+use crate::render_object::RenderObject;
 use crate::uniform::TransformBinding;
 
 use crate::mesh::Mesh;
-use crate::pipeline::create_triangle_pipeline;
-use crate::shader::create_triangle_shader;
+use crate::pipeline::create_mesh_pipeline;
+use crate::shader::create_mesh_shader;
 use std::time::Instant;
 
 use crate::RenderOutcome;
@@ -28,12 +31,16 @@ pub struct Renderer {
     device: Device,
     queue: Queue,
 
-    triangle_shader: wgpu::ShaderModule,
-    triangle_pipeline: wgpu::RenderPipeline,
+    mesh_shader: wgpu::ShaderModule,
+    mesh_pipeline: wgpu::RenderPipeline,
 
-    quad_mesh: Mesh,
+    cube_mesh: Mesh,
 
-    transform_binding: TransformBinding,
+    camera: Camera,
+    depth_buffer: DepthBuffer,
+
+    transform_layout: wgpu::BindGroupLayout,
+    objects: Vec<RenderObject>,
     animation_start: Instant,
 
     config: SurfaceConfiguration,
@@ -71,26 +78,25 @@ impl Renderer {
             })
             .await?;
 
-        let triangle_shader = create_triangle_shader(&device);
-        let quad_mesh = Mesh::new(&device, &QUAD_VERTICES, &QUAD_INDICES)
-            .expect("Built-in quad geometry must be valid");
+        let mesh_shader = create_mesh_shader(&device);
+        let cube_mesh = Mesh::new(&device, &CUBE_VERTICES, &CUBE_INDICES)
+            .expect("Built-in cube geometry must be valid");
         let config = Self::create_surface_config(&surface, &adapter, size.width, size.height)?;
 
+        let depth_buffer = DepthBuffer::new(&device, config.width, config.height);
         let surface_ready = size.width > 0 && size.height > 0;
-        let transform_binding = TransformBinding::new(&device);
+        let transform_layout = TransformBinding::create_layout(&device);
 
-        let triangle_pipeline = create_triangle_pipeline(
-            &device,
-            &triangle_shader,
-            config.format,
-            transform_binding.layout(),
-        );
+        let objects = create_demo_scene(&device, &transform_layout);
+        let mesh_pipeline =
+            create_mesh_pipeline(&device, &mesh_shader, config.format, &transform_layout);
         if surface_ready {
             surface.configure(&device, &config);
         }
 
         // 5. Build the renderer.
         Ok(Self {
+            camera: Camera::new(),
             instance,
             window,
 
@@ -98,15 +104,16 @@ impl Renderer {
             adapter,
             device,
             queue,
-
-            triangle_shader,
-            triangle_pipeline,
-            quad_mesh,
-            transform_binding,
+            mesh_shader,
+            mesh_pipeline,
+            cube_mesh,
+            transform_layout,
+            objects,
             animation_start: Instant::now(),
             config,
             surface_ready,
             stats: RenderStats::default(),
+            depth_buffer,
         })
     }
 
@@ -126,6 +133,9 @@ impl Renderer {
 
         self.surface.configure(&self.device, &self.config);
 
+        self.depth_buffer
+            .resize(&self.device, self.config.width, self.config.height);
+
         self.surface_ready = true;
     }
     fn recreate_surface(&mut self) -> Result<(), RendererError> {
@@ -141,11 +151,11 @@ impl Renderer {
 
         // Rebuild the pipeline only if the target format changes.
         let new_pipeline = if config.format != self.config.format {
-            Some(create_triangle_pipeline(
+            Some(create_mesh_pipeline(
                 &self.device,
-                &self.triangle_shader,
+                &self.mesh_shader,
                 config.format,
-                self.transform_binding.layout(),
+                &self.transform_layout,
             ))
         } else {
             None
@@ -157,9 +167,10 @@ impl Renderer {
 
         self.surface = surface;
         self.config = config;
-
+        self.depth_buffer
+            .resize(&self.device, self.config.width, self.config.height);
         if let Some(pipeline) = new_pipeline {
-            self.triangle_pipeline = pipeline;
+            self.mesh_pipeline = pipeline;
         }
 
         self.surface_ready = surface_ready;
@@ -187,6 +198,8 @@ impl Renderer {
                 self.config.height = height;
 
                 self.surface.configure(&self.device, &self.config);
+
+                self.depth_buffer.resize(&self.device, width, height);
 
                 self.surface_ready = true;
             }
@@ -254,9 +267,9 @@ impl Renderer {
         println!("Max buffer size: {} bytes", limits.max_buffer_size,);
 
         println!("Enabled features: {:?}", self.device.features(),);
-        println!("Mesh vertices: {}", self.quad_mesh.vertex_count(),);
+        println!("Mesh vertices: {}", self.cube_mesh.vertex_count(),);
 
-        println!("Mesh indices: {}", self.quad_mesh.index_count(),);
+        println!("Mesh indices: {}", self.cube_mesh.index_count(),);
         println!("=====================================");
         println!();
     }
@@ -327,9 +340,22 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Main Command Encoder"),
             });
+        // 1. Update the demo animation.
+        let elapsed_seconds = self.animation_start.elapsed().as_secs_f32();
 
-        // 4. Record the main render pass.
+        if let Some(object) = self.objects.first_mut() {
+            object.transform.rotation = glam::Quat::from_rotation_y(0.5 + elapsed_seconds * 0.7);
+        }
 
+        // 2. Compute the shared camera matrix.
+        let view_projection = self
+            .camera
+            .view_projection_matrix(self.config.width, self.config.height);
+
+        // 3. Upload each object's transformation.
+        for object in &self.objects {
+            object.update_uniform(&self.queue, view_projection);
+        }
         {
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Main Render Pass"),
@@ -352,24 +378,30 @@ impl Renderer {
                     },
                 })],
 
-                depth_stencil_attachment: None,
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: self.depth_buffer.view(),
+
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+
+                        store: wgpu::StoreOp::Discard,
+                    }),
+
+                    stencil_ops: None,
+                }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let elapsed_seconds = self.animation_start.elapsed().as_secs_f32();
-
-            let transform = demo_transform(elapsed_seconds, self.config.width, self.config.height);
-
-            self.transform_binding.update(&self.queue, transform);
             // Select the graphics pipeline.
 
-            render_pass.set_pipeline(&self.triangle_pipeline);
+            render_pass.set_pipeline(&self.mesh_pipeline);
 
-            render_pass.set_bind_group(0, self.transform_binding.bind_group(), &[]);
+            for object in &self.objects {
+                render_pass.set_bind_group(0, object.bind_group(), &[]);
 
-            self.quad_mesh.draw(&mut render_pass);
-            self.quad_mesh.draw(&mut render_pass);
+                self.cube_mesh.draw(&mut render_pass);
+            }
         }
 
         // 5. Submit the recorded commands.
@@ -401,5 +433,17 @@ impl Renderer {
 
     pub fn reset_stats(&mut self) {
         self.stats.reset();
+    }
+
+    pub fn set_camera_orientation(&mut self, yaw: f32, pitch: f32) {
+        self.camera.set_orientation(yaw, pitch);
+    }
+
+    pub fn move_camera(&mut self, movement: [f32; 3], distance: f32) {
+        self.camera.move_local(movement, distance);
+    }
+
+    pub fn reset_camera(&mut self) {
+        self.camera = Camera::new();
     }
 }
