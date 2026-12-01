@@ -16,15 +16,73 @@ pub(crate) fn create_mesh_shader(device: &Device) -> ShaderModule {
 mod tests {
     use super::*;
 
+    use crate::lighting::LightingUniform;
+    use crate::material::MaterialUniform;
+    use crate::uniform::TransformUniform;
     use naga::ShaderStage;
     use naga::front::wgsl;
     use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+    use std::mem::{offset_of, size_of};
 
     fn parse_mesh_shader() -> naga::Module {
         wgsl::parse_str(MESH_SHADER_SOURCE)
             .unwrap_or_else(|error| panic!("{}", error.emit_to_string(MESH_SHADER_SOURCE,),))
     }
 
+    fn assert_uniform_layout(
+        module: &naga::Module,
+        variable_name: &str,
+        group: u32,
+        expected_size: usize,
+        expected_fields: &[(&str, usize)],
+    ) {
+        let variable = module
+            .global_variables
+            .iter()
+            .find_map(|(_, variable)| {
+                if variable.name.as_deref() == Some(variable_name) {
+                    Some(variable)
+                } else {
+                    None
+                }
+            })
+            .expect("Missing shader uniform");
+
+        assert_eq!(variable.space, naga::AddressSpace::Uniform,);
+
+        let binding = variable.binding.as_ref().expect("Missing uniform binding");
+
+        assert_eq!(binding.group, group);
+        assert_eq!(binding.binding, 0);
+
+        let naga::TypeInner::Struct { members, span } = &module.types[variable.ty].inner else {
+            panic!("Expected a uniform structure");
+        };
+
+        assert_eq!(
+            *span as usize, expected_size,
+            "Incorrect size for {variable_name}"
+        );
+
+        assert_eq!(
+            members.len(),
+            expected_fields.len(),
+            "Incorrect field count for {variable_name}"
+        );
+
+        for &(name, offset) in expected_fields {
+            let member = members
+                .iter()
+                .find(|member| member.name.as_deref() == Some(name))
+                .expect("Missing uniform field");
+
+            assert_eq!(
+                member.offset as usize, offset,
+                "Incorrect offset for {variable_name}.{name}"
+            );
+        }
+    }
     #[test]
     fn mesh_shader_is_valid_wgsl() {
         let module = parse_mesh_shader();
@@ -118,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn fragment_shader_uses_color_interface() {
+    fn fragment_shader_uses_expected_interface() {
         let module = parse_mesh_shader();
 
         let entry = module
@@ -129,17 +187,27 @@ mod tests {
 
         let arguments = &entry.function.arguments;
 
-        assert_eq!(arguments.len(), 1, "Expected one fragment shader input",);
+        let expected_inputs = [("color", 0), ("normal", 1), ("world_position", 2)];
 
-        let input = &arguments[0];
+        assert_eq!(arguments.len(), expected_inputs.len());
 
-        assert!(
-            matches!(
-                input.binding.as_ref(),
-                Some(naga::Binding::Location { location: 0, .. })
-            ),
-            "Fragment color must use location 0",
-        );
+        for (name, location) in expected_inputs {
+            let input = arguments
+                .iter()
+                .find(|argument| argument.name.as_deref() == Some(name))
+                .expect("Missing fragment shader input");
+
+            assert!(
+                matches!(
+                    input.binding.as_ref(),
+                    Some(naga::Binding::Location {
+                        location: actual_location,
+                        ..
+                    }) if *actual_location == location
+                ),
+                "Incorrect fragment shader location for {name}",
+            );
+        }
 
         let result = entry
             .function
@@ -156,7 +224,7 @@ mod tests {
         );
     }
     #[test]
-    fn vertex_shader_has_position_and_color_inputs() {
+    fn vertex_shader_has_expected_inputs() {
         let module = parse_mesh_shader();
 
         let entry = module
@@ -175,8 +243,7 @@ mod tests {
             panic!("Vertex input must be a structure");
         };
 
-        let expected_attributes = [("position", 0), ("color", 1)];
-
+        let expected_attributes = [("position", 0), ("color", 1), ("normal", 2)];
         assert_eq!(members.len(), expected_attributes.len(),);
 
         for (name, location) in expected_attributes {
@@ -202,29 +269,86 @@ mod tests {
     fn shader_has_transform_uniform_binding() {
         let module = parse_mesh_shader();
 
-        let uniform = module
-            .global_variables
-            .iter()
-            .find_map(|(_, variable)| {
-                if variable.name.as_deref() == Some("uniforms") {
-                    Some(variable)
-                } else {
-                    None
-                }
-            })
-            .expect("Missing transform uniform");
+        assert_uniform_layout(
+            &module,
+            "uniforms",
+            0,
+            size_of::<TransformUniform>(),
+            &[
+                ("transform", offset_of!(TransformUniform, transform)),
+                ("normal_matrix", offset_of!(TransformUniform, normal_matrix)),
+                ("model", offset_of!(TransformUniform, model)),
+            ],
+        );
+    }
 
-        assert_eq!(uniform.space, naga::AddressSpace::Uniform,);
+    #[test]
+    fn shader_has_lighting_uniform_binding() {
+        let module = parse_mesh_shader();
 
-        let binding = uniform.binding.as_ref().expect("Missing uniform binding");
+        assert_uniform_layout(
+            &module,
+            "lighting",
+            1,
+            size_of::<LightingUniform>(),
+            &[
+                ("ambient_color", offset_of!(LightingUniform, ambient_color)),
+                (
+                    "ambient_intensity",
+                    offset_of!(LightingUniform, ambient_intensity),
+                ),
+                (
+                    "directional_color",
+                    offset_of!(LightingUniform, directional_color),
+                ),
+                (
+                    "directional_intensity",
+                    offset_of!(LightingUniform, directional_intensity),
+                ),
+                (
+                    "directional_direction",
+                    offset_of!(LightingUniform, directional_direction),
+                ),
+                (
+                    "direction_padding",
+                    offset_of!(LightingUniform, direction_padding),
+                ),
+                (
+                    "camera_position",
+                    offset_of!(LightingUniform, camera_position),
+                ),
+                (
+                    "camera_padding",
+                    offset_of!(LightingUniform, camera_padding),
+                ),
+            ],
+        );
+    }
+    #[test]
+    fn shader_has_material_uniform_binding() {
+        let module = parse_mesh_shader();
 
-        assert_eq!(binding.group, 0);
-        assert_eq!(binding.binding, 0);
-
-        let naga::TypeInner::Struct { span, .. } = &module.types[uniform.ty].inner else {
-            panic!("Expected a uniform structure");
-        };
-
-        assert_eq!(*span, 64);
+        assert_uniform_layout(
+            &module,
+            "material",
+            2,
+            size_of::<MaterialUniform>(),
+            &[
+                ("base_color", offset_of!(MaterialUniform, base_color)),
+                (
+                    "specular_strength",
+                    offset_of!(MaterialUniform, specular_strength),
+                ),
+                (
+                    "specular_color",
+                    offset_of!(MaterialUniform, specular_color),
+                ),
+                ("shininess", offset_of!(MaterialUniform, shininess)),
+                ("shading_model", offset_of!(MaterialUniform, shading_model)),
+                ("toon_levels", offset_of!(MaterialUniform, toon_levels)),
+                ("rim_strength", offset_of!(MaterialUniform, rim_strength)),
+                ("rim_power", offset_of!(MaterialUniform, rim_power)),
+            ],
+        );
     }
 }

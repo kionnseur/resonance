@@ -1,12 +1,16 @@
-use crate::transform::Transform;
-use crate::uniform::TransformBinding;
+use std::sync::Arc;
 
 use glam::Mat4;
+
+use crate::material::MaterialBinding;
+use crate::transform::Transform;
+use crate::uniform::TransformBinding;
 
 pub(crate) struct RenderObject {
     pub transform: Transform,
 
     transform_binding: TransformBinding,
+    material: Arc<MaterialBinding>,
 }
 
 impl RenderObject {
@@ -14,11 +18,12 @@ impl RenderObject {
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         transform: Transform,
+        material: Arc<MaterialBinding>,
     ) -> Self {
         Self {
             transform,
-
             transform_binding: TransformBinding::new(device, layout),
+            material,
         }
     }
 
@@ -27,10 +32,17 @@ impl RenderObject {
 
         let mvp = view_projection * model;
 
-        self.transform_binding.update(queue, mvp);
+        let normal_matrix = Mat4::from_mat3(self.transform.normal_matrix());
+
+        self.transform_binding
+            .update(queue, mvp, normal_matrix, model);
     }
 
     pub(crate) fn bind_group(&self) -> &wgpu::BindGroup {
         self.transform_binding.bind_group()
+    }
+
+    pub(crate) fn material_bind_group(&self) -> &wgpu::BindGroup {
+        self.material.bind_group()
     }
 }

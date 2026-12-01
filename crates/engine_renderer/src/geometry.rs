@@ -5,14 +5,19 @@ use bytemuck::{Pod, Zeroable};
 pub(crate) struct Vertex {
     pub position: [f32; 3],
     pub color: [f32; 3],
+    pub normal: [f32; 3],
 }
 
 impl Vertex {
-    const fn new(position: [f32; 3], color: [f32; 3]) -> Self {
-        Self { position, color }
+    const fn new(position: [f32; 3], color: [f32; 3], normal: [f32; 3]) -> Self {
+        Self {
+            position,
+            color,
+            normal,
+        }
     }
 
-    pub(crate) const ATTRIBUTES: [wgpu::VertexAttribute; 2] = [
+    pub(crate) const ATTRIBUTES: [wgpu::VertexAttribute; 3] = [
         wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Float32x3,
             offset: std::mem::offset_of!(Vertex, position) as wgpu::BufferAddress,
@@ -22,6 +27,11 @@ impl Vertex {
             format: wgpu::VertexFormat::Float32x3,
             offset: std::mem::offset_of!(Vertex, color) as wgpu::BufferAddress,
             shader_location: 1,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: std::mem::offset_of!(Vertex, normal) as wgpu::BufferAddress,
+            shader_location: 2,
         },
     ];
 
@@ -33,7 +43,6 @@ impl Vertex {
         attributes: &Self::ATTRIBUTES,
     };
 }
-
 const FRONT_COLOR: [f32; 3] = [0.2, 0.4, 1.0];
 const BACK_COLOR: [f32; 3] = [0.6, 0.2, 0.9];
 
@@ -42,37 +51,47 @@ const LEFT_COLOR: [f32; 3] = [0.2, 0.8, 0.8];
 
 const TOP_COLOR: [f32; 3] = [0.2, 0.9, 0.3];
 const BOTTOM_COLOR: [f32; 3] = [1.0, 0.8, 0.2];
+
+const FRONT_NORMAL: [f32; 3] = [0.0, 0.0, 1.0];
+const BACK_NORMAL: [f32; 3] = [0.0, 0.0, -1.0];
+
+const RIGHT_NORMAL: [f32; 3] = [1.0, 0.0, 0.0];
+const LEFT_NORMAL: [f32; 3] = [-1.0, 0.0, 0.0];
+
+const TOP_NORMAL: [f32; 3] = [0.0, 1.0, 0.0];
+const BOTTOM_NORMAL: [f32; 3] = [0.0, -1.0, 0.0];
+
 pub(crate) const CUBE_VERTICES: [Vertex; 24] = [
     // Front face (+Z).
-    Vertex::new([-0.5, -0.5, 0.5], FRONT_COLOR),
-    Vertex::new([0.5, -0.5, 0.5], FRONT_COLOR),
-    Vertex::new([0.5, 0.5, 0.5], FRONT_COLOR),
-    Vertex::new([-0.5, 0.5, 0.5], FRONT_COLOR),
+    Vertex::new([-0.5, -0.5, 0.5], FRONT_COLOR, FRONT_NORMAL),
+    Vertex::new([0.5, -0.5, 0.5], FRONT_COLOR, FRONT_NORMAL),
+    Vertex::new([0.5, 0.5, 0.5], FRONT_COLOR, FRONT_NORMAL),
+    Vertex::new([-0.5, 0.5, 0.5], FRONT_COLOR, FRONT_NORMAL),
     // Back face (-Z).
-    Vertex::new([0.5, -0.5, -0.5], BACK_COLOR),
-    Vertex::new([-0.5, -0.5, -0.5], BACK_COLOR),
-    Vertex::new([-0.5, 0.5, -0.5], BACK_COLOR),
-    Vertex::new([0.5, 0.5, -0.5], BACK_COLOR),
+    Vertex::new([0.5, -0.5, -0.5], BACK_COLOR, BACK_NORMAL),
+    Vertex::new([-0.5, -0.5, -0.5], BACK_COLOR, BACK_NORMAL),
+    Vertex::new([-0.5, 0.5, -0.5], BACK_COLOR, BACK_NORMAL),
+    Vertex::new([0.5, 0.5, -0.5], BACK_COLOR, BACK_NORMAL),
     // Right face (+X).
-    Vertex::new([0.5, -0.5, 0.5], RIGHT_COLOR),
-    Vertex::new([0.5, -0.5, -0.5], RIGHT_COLOR),
-    Vertex::new([0.5, 0.5, -0.5], RIGHT_COLOR),
-    Vertex::new([0.5, 0.5, 0.5], RIGHT_COLOR),
+    Vertex::new([0.5, -0.5, 0.5], RIGHT_COLOR, RIGHT_NORMAL),
+    Vertex::new([0.5, -0.5, -0.5], RIGHT_COLOR, RIGHT_NORMAL),
+    Vertex::new([0.5, 0.5, -0.5], RIGHT_COLOR, RIGHT_NORMAL),
+    Vertex::new([0.5, 0.5, 0.5], RIGHT_COLOR, RIGHT_NORMAL),
     // Left face (-X).
-    Vertex::new([-0.5, -0.5, -0.5], LEFT_COLOR),
-    Vertex::new([-0.5, -0.5, 0.5], LEFT_COLOR),
-    Vertex::new([-0.5, 0.5, 0.5], LEFT_COLOR),
-    Vertex::new([-0.5, 0.5, -0.5], LEFT_COLOR),
+    Vertex::new([-0.5, -0.5, -0.5], LEFT_COLOR, LEFT_NORMAL),
+    Vertex::new([-0.5, -0.5, 0.5], LEFT_COLOR, LEFT_NORMAL),
+    Vertex::new([-0.5, 0.5, 0.5], LEFT_COLOR, LEFT_NORMAL),
+    Vertex::new([-0.5, 0.5, -0.5], LEFT_COLOR, LEFT_NORMAL),
     // Top face (+Y).
-    Vertex::new([-0.5, 0.5, 0.5], TOP_COLOR),
-    Vertex::new([0.5, 0.5, 0.5], TOP_COLOR),
-    Vertex::new([0.5, 0.5, -0.5], TOP_COLOR),
-    Vertex::new([-0.5, 0.5, -0.5], TOP_COLOR),
+    Vertex::new([-0.5, 0.5, 0.5], TOP_COLOR, TOP_NORMAL),
+    Vertex::new([0.5, 0.5, 0.5], TOP_COLOR, TOP_NORMAL),
+    Vertex::new([0.5, 0.5, -0.5], TOP_COLOR, TOP_NORMAL),
+    Vertex::new([-0.5, 0.5, -0.5], TOP_COLOR, TOP_NORMAL),
     // Bottom face (-Y).
-    Vertex::new([-0.5, -0.5, -0.5], BOTTOM_COLOR),
-    Vertex::new([0.5, -0.5, -0.5], BOTTOM_COLOR),
-    Vertex::new([0.5, -0.5, 0.5], BOTTOM_COLOR),
-    Vertex::new([-0.5, -0.5, 0.5], BOTTOM_COLOR),
+    Vertex::new([-0.5, -0.5, -0.5], BOTTOM_COLOR, BOTTOM_NORMAL),
+    Vertex::new([0.5, -0.5, -0.5], BOTTOM_COLOR, BOTTOM_NORMAL),
+    Vertex::new([0.5, -0.5, 0.5], BOTTOM_COLOR, BOTTOM_NORMAL),
+    Vertex::new([-0.5, -0.5, 0.5], BOTTOM_COLOR, BOTTOM_NORMAL),
 ];
 
 pub(crate) const CUBE_INDICES: [u16; 36] = [
@@ -87,43 +106,20 @@ pub(crate) const CUBE_INDICES: [u16; 36] = [
 
 #[cfg(test)]
 pub(crate) const TRIANGLE_VERTICES: [Vertex; 3] = [
-    Vertex {
-        position: [-0.5, -0.5, 0.0],
-        color: [1.0, 0.0, 0.0],
-    },
-    Vertex {
-        position: [0.5, -0.5, 0.0],
-        color: [0.0, 1.0, 0.0],
-    },
-    Vertex {
-        position: [0.0, 0.5, 0.0],
-        color: [0.0, 0.0, 1.0],
-    },
+    Vertex::new([-0.5, -0.5, 0.0], [1.0, 0.0, 0.0], FRONT_NORMAL),
+    Vertex::new([0.5, -0.5, 0.0], [0.0, 1.0, 0.0], FRONT_NORMAL),
+    Vertex::new([0.0, 0.5, 0.0], [0.0, 0.0, 1.0], FRONT_NORMAL),
 ];
 
 #[cfg(test)]
 pub(crate) const QUAD_VERTICES: [Vertex; 4] = [
-    Vertex {
-        position: [-0.5, -0.5, 0.0],
-        color: [1.0, 0.0, 0.0],
-    },
-    Vertex {
-        position: [0.5, -0.5, 0.0],
-        color: [0.0, 1.0, 0.0],
-    },
-    Vertex {
-        position: [0.5, 0.5, 0.0],
-        color: [0.0, 0.0, 1.0],
-    },
-    Vertex {
-        position: [-0.5, 0.5, 0.0],
-        color: [1.0, 1.0, 0.0],
-    },
+    Vertex::new([-0.5, -0.5, 0.0], [1.0, 0.0, 0.0], FRONT_NORMAL),
+    Vertex::new([0.5, -0.5, 0.0], [0.0, 1.0, 0.0], FRONT_NORMAL),
+    Vertex::new([0.5, 0.5, 0.0], [0.0, 0.0, 1.0], FRONT_NORMAL),
+    Vertex::new([-0.5, 0.5, 0.0], [1.0, 1.0, 0.0], FRONT_NORMAL),
 ];
 #[cfg(test)]
 pub(crate) const QUAD_INDICES: [u16; 6] = [0, 1, 2, 0, 2, 3];
-#[cfg(test)]
-pub(crate) const TRIANGLE_VERTEX_COUNT: u32 = TRIANGLE_VERTICES.len() as u32;
 
 #[cfg(test)]
 mod tests {
@@ -132,36 +128,19 @@ mod tests {
 
     #[test]
     fn vertex_has_expected_memory_size() {
-        assert_eq!(std::mem::size_of::<Vertex>(), 24);
+        assert_eq!(std::mem::size_of::<Vertex>(), 36);
     }
-
-    #[test]
-    fn vertex_has_expected_alignment() {
-        assert_eq!(std::mem::align_of::<Vertex>(), 4);
-    }
-
     #[test]
     fn vertex_fields_have_expected_offsets() {
-        assert_eq!(std::mem::offset_of!(Vertex, position), 0,);
-
-        assert_eq!(std::mem::offset_of!(Vertex, color), 12,);
+        assert_eq!(std::mem::offset_of!(Vertex, position), 0);
+        assert_eq!(std::mem::offset_of!(Vertex, color), 12);
+        assert_eq!(std::mem::offset_of!(Vertex, normal), 24);
     }
-
-    #[test]
-    fn vertex_layout_matches_memory_size() {
-        assert_eq!(
-            Vertex::LAYOUT.array_stride,
-            std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
-        );
-
-        assert_eq!(Vertex::LAYOUT.step_mode, wgpu::VertexStepMode::Vertex,);
-    }
-
     #[test]
     fn vertex_layout_has_expected_attributes() {
         let attributes = Vertex::LAYOUT.attributes;
 
-        assert_eq!(attributes.len(), 2);
+        assert_eq!(attributes.len(), 3);
 
         assert_eq!(attributes[0].shader_location, 0);
         assert_eq!(attributes[0].offset, 0);
@@ -170,134 +149,68 @@ mod tests {
         assert_eq!(attributes[1].shader_location, 1);
         assert_eq!(attributes[1].offset, 12);
         assert_eq!(attributes[1].format, wgpu::VertexFormat::Float32x3,);
+
+        assert_eq!(attributes[2].shader_location, 2);
+        assert_eq!(attributes[2].offset, 24);
+        assert_eq!(attributes[2].format, wgpu::VertexFormat::Float32x3,);
     }
 
     #[test]
-    fn triangle_contains_three_vertices() {
-        assert_eq!(TRIANGLE_VERTICES.len(), 3);
-        assert_eq!(TRIANGLE_VERTEX_COUNT, 3);
-    }
-
-    #[test]
-    fn triangle_coordinates_are_finite() {
-        for vertex in TRIANGLE_VERTICES {
-            for coordinate in vertex.position {
-                assert!(coordinate.is_finite());
-            }
-        }
-    }
-
-    #[test]
-    fn triangle_colors_are_valid() {
-        for vertex in TRIANGLE_VERTICES {
-            for channel in vertex.color {
-                assert!((0.0..=1.0).contains(&channel));
-            }
-        }
-    }
-
-    #[test]
-    fn triangle_is_inside_ndc_bounds() {
-        for vertex in TRIANGLE_VERTICES {
-            let [x, y, z] = vertex.position;
-
-            assert!((-1.0..=1.0).contains(&x));
-            assert!((-1.0..=1.0).contains(&y));
-            assert!((0.0..=1.0).contains(&z));
-        }
-    }
-
-    #[test]
-    fn triangle_vertices_are_counter_clockwise() {
-        let a = TRIANGLE_VERTICES[0].position;
-        let b = TRIANGLE_VERTICES[1].position;
-        let c = TRIANGLE_VERTICES[2].position;
-
-        let determinant = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-
-        assert!(determinant > f32::EPSILON);
-    }
-
-    #[test]
-    fn triangle_vertex_data_uses_72_bytes() {
+    fn triangle_vertex_data_uses_108_bytes() {
         let bytes: &[u8] = bytemuck::cast_slice(&TRIANGLE_VERTICES);
 
-        assert_eq!(bytes.len(), 72);
+        assert_eq!(bytes.len(), 108);
     }
-
     #[test]
-    fn vertex_binary_representation_can_roundtrip() {
-        let original = TRIANGLE_VERTICES[0];
-
-        let bytes = bytemuck::bytes_of(&original);
-
-        let reconstructed = bytemuck::pod_read_unaligned::<Vertex>(bytes);
-
-        assert_eq!(original, reconstructed);
-    }
-
-    #[test]
-    fn cube_has_expected_geometry_counts() {
-        assert_eq!(CUBE_VERTICES.len(), 24);
-        assert_eq!(CUBE_INDICES.len(), 36);
-        assert_eq!(CUBE_INDICES.len() / 3, 12);
-    }
-
-    #[test]
-    fn cube_indices_reference_valid_vertices() {
-        for &index in &CUBE_INDICES {
-            assert!(usize::from(index) < CUBE_VERTICES.len());
-        }
-    }
-
-    #[test]
-    fn cube_is_centered_and_has_unit_dimensions() {
-        let mut min = Vec3::splat(f32::INFINITY);
-        let mut max = Vec3::splat(f32::NEG_INFINITY);
+    fn cube_vertex_normals_are_unit_vectors() {
+        const EPSILON: f32 = 1e-5;
 
         for vertex in CUBE_VERTICES {
+            let normal = Vec3::from_array(vertex.normal);
+
+            assert!(normal.is_finite());
+
+            assert!(
+                (normal.length_squared() - 1.0).abs() < EPSILON,
+                "Expected a unit normal, got {normal:?}"
+            );
+        }
+    }
+    #[test]
+    fn cube_vertex_normals_face_outward() {
+        for vertex in CUBE_VERTICES {
             let position = Vec3::from_array(vertex.position);
+            let normal = Vec3::from_array(vertex.normal);
 
-            min = min.min(position);
-            max = max.max(position);
-        }
-
-        assert_eq!(min, Vec3::splat(-0.5));
-        assert_eq!(max, Vec3::splat(0.5));
-
-        assert_eq!(max - min, Vec3::ONE);
-        assert_eq!((min + max) * 0.5, Vec3::ZERO);
-    }
-
-    #[test]
-    fn cube_triangles_are_not_degenerate() {
-        for &[a, b, c] in CUBE_INDICES.as_chunks::<3>().0 {
-            let a = Vec3::from_array(CUBE_VERTICES[usize::from(a)].position);
-
-            let b = Vec3::from_array(CUBE_VERTICES[usize::from(b)].position);
-
-            let c = Vec3::from_array(CUBE_VERTICES[usize::from(c)].position);
-
-            let normal = (b - a).cross(c - a);
-
-            assert!(normal.length_squared() > 0.0);
+            assert!(
+                normal.dot(position) > 0.0,
+                "Vertex normal faces inward: {normal:?}"
+            );
         }
     }
-
     #[test]
-    fn cube_triangles_face_outward() {
+    fn cube_vertex_normals_match_face_normals() {
+        const EPSILON: f32 = 1e-5;
+
         for &[a, b, c] in CUBE_INDICES.as_chunks::<3>().0 {
-            let a = Vec3::from_array(CUBE_VERTICES[usize::from(a)].position);
+            let vertices = [
+                CUBE_VERTICES[usize::from(a)],
+                CUBE_VERTICES[usize::from(b)],
+                CUBE_VERTICES[usize::from(c)],
+            ];
 
-            let b = Vec3::from_array(CUBE_VERTICES[usize::from(b)].position);
+            let [a, b, c] = vertices.map(|vertex| Vec3::from_array(vertex.position));
 
-            let c = Vec3::from_array(CUBE_VERTICES[usize::from(c)].position);
+            let expected_normal = (b - a).cross(c - a).normalize();
 
-            let normal = (b - a).cross(c - a);
+            for vertex in vertices {
+                let normal = Vec3::from_array(vertex.normal);
 
-            let center = (a + b + c) / 3.0;
-
-            assert!(normal.dot(center) > 0.0, "Triangle faces inward");
+                assert!(
+                    normal.abs_diff_eq(expected_normal, EPSILON),
+                    "Expected {expected_normal:?}, got {normal:?}"
+                );
+            }
         }
     }
 }

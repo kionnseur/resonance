@@ -6,16 +6,19 @@ use wgpu::util::DeviceExt;
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub(crate) struct TransformUniform {
     pub transform: [[f32; 4]; 4],
+    pub normal_matrix: [[f32; 4]; 4],
+    pub model: [[f32; 4]; 4],
 }
 
 impl TransformUniform {
-    pub(crate) fn new(matrix: Mat4) -> Self {
+    pub(crate) fn new(matrix: Mat4, normal_matrix: Mat4, model: Mat4) -> Self {
         Self {
             transform: matrix.to_cols_array_2d(),
+            normal_matrix: normal_matrix.to_cols_array_2d(),
+            model: model.to_cols_array_2d(),
         }
     }
 }
-
 pub(crate) struct TransformBinding {
     buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -47,8 +50,7 @@ impl TransformBinding {
     }
 
     pub(crate) fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Self {
-        let uniform = TransformUniform::new(Mat4::IDENTITY);
-
+        let uniform = TransformUniform::new(Mat4::IDENTITY, Mat4::IDENTITY, Mat4::IDENTITY);
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Transform Uniform Buffer"),
 
@@ -76,8 +78,14 @@ impl TransformBinding {
         &self.bind_group
     }
 
-    pub(crate) fn update(&self, queue: &wgpu::Queue, matrix: Mat4) {
-        let uniform = TransformUniform::new(matrix);
+    pub(crate) fn update(
+        &self,
+        queue: &wgpu::Queue,
+        matrix: Mat4,
+        normal_matrix: Mat4,
+        model: Mat4,
+    ) {
+        let uniform = TransformUniform::new(matrix, normal_matrix, model);
 
         queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&uniform));
     }
@@ -89,9 +97,8 @@ mod tests {
 
     #[test]
     fn transform_uniform_has_expected_size() {
-        assert_eq!(std::mem::size_of::<TransformUniform>(), 64,);
+        assert_eq!(std::mem::size_of::<TransformUniform>(), 192,);
     }
-
     #[test]
     fn transform_uniform_has_expected_alignment() {
         assert_eq!(std::mem::align_of::<TransformUniform>(), 16,);
@@ -99,8 +106,7 @@ mod tests {
 
     #[test]
     fn identity_matrix_is_preserved() {
-        let uniform = TransformUniform::new(Mat4::IDENTITY);
-
+        let uniform = TransformUniform::new(Mat4::IDENTITY, Mat4::IDENTITY, Mat4::IDENTITY);
         assert_eq!(
             uniform.transform,
             [
@@ -116,8 +122,33 @@ mod tests {
     fn translation_is_stored_in_fourth_column() {
         let matrix = Mat4::from_translation(glam::Vec3::new(2.0, 3.0, 4.0));
 
-        let uniform = TransformUniform::new(matrix);
-
+        let uniform = TransformUniform::new(matrix, Mat4::IDENTITY, matrix);
         assert_eq!(uniform.transform[3], [2.0, 3.0, 4.0, 1.0],);
+    }
+    #[test]
+    fn transform_uniform_has_expected_offsets() {
+        use std::mem::offset_of;
+
+        assert_eq!(offset_of!(TransformUniform, transform), 0,);
+
+        assert_eq!(offset_of!(TransformUniform, normal_matrix), 64,);
+
+        assert_eq!(offset_of!(TransformUniform, model), 128,);
+    }
+    #[test]
+    fn transform_uniform_preserves_all_matrices() {
+        let mvp = Mat4::IDENTITY;
+
+        let model = Mat4::from_translation(glam::Vec3::new(1.0, 2.0, 3.0));
+
+        let normal_matrix = Mat4::from_rotation_y(0.5);
+
+        let uniform = TransformUniform::new(mvp, normal_matrix, model);
+
+        assert_eq!(uniform.transform, mvp.to_cols_array_2d(),);
+
+        assert_eq!(uniform.normal_matrix, normal_matrix.to_cols_array_2d(),);
+
+        assert_eq!(uniform.model, model.to_cols_array_2d(),);
     }
 }

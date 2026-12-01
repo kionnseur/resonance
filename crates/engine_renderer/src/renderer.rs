@@ -2,6 +2,8 @@ use crate::camera::Camera;
 use crate::demo_scene::create_demo_scene;
 use crate::depth::DepthBuffer;
 use crate::geometry::{CUBE_INDICES, CUBE_VERTICES};
+use crate::lighting::{AmbientLight, DirectionalLight, LightingBinding, SceneLighting};
+use crate::material::MaterialBinding;
 use crate::render_object::RenderObject;
 use crate::uniform::TransformBinding;
 
@@ -40,6 +42,11 @@ pub struct Renderer {
     depth_buffer: DepthBuffer,
 
     transform_layout: wgpu::BindGroupLayout,
+    lighting_layout: wgpu::BindGroupLayout,
+    lighting_binding: LightingBinding,
+    scene_lighting: SceneLighting,
+    material_layout: wgpu::BindGroupLayout,
+
     objects: Vec<RenderObject>,
     animation_start: Instant,
 
@@ -52,16 +59,17 @@ impl Renderer {
     pub async fn new(window: Arc<Window>) -> Result<Self, RendererError> {
         // 1. Initialize graphics backends.
         let instance = wgpu::Instance::default();
+
         // 2. Create the presentation surface.
         let size = window.inner_size();
-        let surface = instance.create_surface(Arc::clone(&window))?; // 3. Select a compatible graphics adapter.
+        let surface = instance.create_surface(Arc::clone(&window))?;
+
+        // 3. Select a compatible graphics adapter.
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 apply_limit_buckets: false,
                 power_preference: wgpu::PowerPreference::HighPerformance,
-
                 compatible_surface: Some(&surface),
-
                 force_fallback_adapter: false,
             })
             .await?;
@@ -79,17 +87,42 @@ impl Renderer {
             .await?;
 
         let mesh_shader = create_mesh_shader(&device);
+
         let cube_mesh = Mesh::new(&device, &CUBE_VERTICES, &CUBE_INDICES)
             .expect("Built-in cube geometry must be valid");
+
         let config = Self::create_surface_config(&surface, &adapter, size.width, size.height)?;
 
         let depth_buffer = DepthBuffer::new(&device, config.width, config.height);
+
         let surface_ready = size.width > 0 && size.height > 0;
+
         let transform_layout = TransformBinding::create_layout(&device);
 
-        let objects = create_demo_scene(&device, &transform_layout);
-        let mesh_pipeline =
-            create_mesh_pipeline(&device, &mesh_shader, config.format, &transform_layout);
+        let lighting_layout = LightingBinding::create_layout(&device);
+
+        let scene_lighting = SceneLighting {
+            ambient: AmbientLight {
+                color: [1.0, 1.0, 1.0],
+                intensity: 0.3,
+            },
+
+            directional: DirectionalLight::new([-1.0, -2.0, -1.0], [1.0, 1.0, 1.0], 0.7),
+        };
+
+        let lighting_binding = LightingBinding::new(&device, &lighting_layout, scene_lighting);
+        let material_layout = MaterialBinding::create_layout(&device);
+
+        let objects = create_demo_scene(&device, &transform_layout, &material_layout);
+        let mesh_pipeline = create_mesh_pipeline(
+            &device,
+            &mesh_shader,
+            config.format,
+            &transform_layout,
+            &lighting_layout,
+            &material_layout,
+        );
+
         if surface_ready {
             surface.configure(&device, &config);
         }
@@ -99,7 +132,6 @@ impl Renderer {
             camera: Camera::new(),
             instance,
             window,
-
             surface,
             adapter,
             device,
@@ -108,6 +140,10 @@ impl Renderer {
             mesh_pipeline,
             cube_mesh,
             transform_layout,
+            lighting_layout,
+            lighting_binding,
+            scene_lighting,
+            material_layout,
             objects,
             animation_start: Instant::now(),
             config,
@@ -119,6 +155,25 @@ impl Renderer {
 
     pub fn surface(&self) -> &Surface<'static> {
         &self.surface
+    }
+    pub fn set_ambient_light(&mut self, color: [f32; 3], intensity: f32) {
+        assert!(
+            color
+                .iter()
+                .all(|component| { component.is_finite() && (0.0..=1.0).contains(component) }),
+            "Ambient color components must be finite and in [0, 1]"
+        );
+
+        assert!(
+            intensity.is_finite() && intensity >= 0.0,
+            "Ambient intensity must be finite and non-negative"
+        );
+
+        self.scene_lighting.ambient = AmbientLight { color, intensity };
+    }
+
+    pub fn set_directional_light(&mut self, direction: [f32; 3], color: [f32; 3], intensity: f32) {
+        self.scene_lighting.directional = DirectionalLight::new(direction, color, intensity);
     }
     fn reconfigure_surface(&mut self) {
         let size = self.window.inner_size();
@@ -156,6 +211,8 @@ impl Renderer {
                 &self.mesh_shader,
                 config.format,
                 &self.transform_layout,
+                &self.lighting_layout,
+                &self.material_layout,
             ))
         } else {
             None
@@ -352,7 +409,13 @@ impl Renderer {
             .camera
             .view_projection_matrix(self.config.width, self.config.height);
 
-        // 3. Upload each object's transformation.
+        // 3. Upload shared lighting and camera data.
+        self.lighting_binding.update(
+            &self.queue,
+            self.scene_lighting,
+            self.camera.position().to_array(),
+        );
+        // 4. Upload each object's transformation.
         for object in &self.objects {
             object.update_uniform(&self.queue, view_projection);
         }
@@ -397,8 +460,12 @@ impl Renderer {
 
             render_pass.set_pipeline(&self.mesh_pipeline);
 
+            render_pass.set_bind_group(1, self.lighting_binding.bind_group(), &[]);
+
             for object in &self.objects {
                 render_pass.set_bind_group(0, object.bind_group(), &[]);
+
+                render_pass.set_bind_group(2, object.material_bind_group(), &[]);
 
                 self.cube_mesh.draw(&mut render_pass);
             }

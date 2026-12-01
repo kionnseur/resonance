@@ -225,14 +225,14 @@ mod tests {
         }
     }
     #[test]
-    fn indexed_quad_uses_108_bytes() {
+    fn indexed_quad_uses_156_bytes() {
         let vertices: &[u8] = bytemuck::cast_slice(&QUAD_VERTICES);
 
         let indices: &[u8] = bytemuck::cast_slice(&QUAD_INDICES);
 
-        assert_eq!(vertices.len(), 96);
+        assert_eq!(vertices.len(), 144);
         assert_eq!(indices.len(), 12);
 
-        assert_eq!(vertices.len() + indices.len(), 108,);
+        assert_eq!(vertices.len() + indices.len(), 156);
     }
 }

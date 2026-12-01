@@ -51,7 +51,9 @@ impl Camera {
 
         self.position += direction.normalize_or_zero() * distance;
     }
-
+    pub(crate) fn position(&self) -> Vec3 {
+        self.position
+    }
     pub(crate) fn view_matrix(&self) -> Mat4 {
         camera::rh::view::look_at_mat4(self.position, self.position + self.forward(), Vec3::Y)
     }

@@ -11,6 +11,8 @@ pub(crate) fn create_mesh_pipeline(
     shader: &ShaderModule,
     surface_format: TextureFormat,
     transform_layout: &wgpu::BindGroupLayout,
+    lighting_layout: &wgpu::BindGroupLayout,
+    material_layout: &wgpu::BindGroupLayout,
 ) -> RenderPipeline {
     let color_targets = [Some(ColorTargetState {
         format: surface_format,
@@ -20,8 +22,11 @@ pub(crate) fn create_mesh_pipeline(
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("Resonance Pipeline Layout"),
 
-        bind_group_layouts: &[Some(transform_layout)],
-
+        bind_group_layouts: &[
+            Some(transform_layout),
+            Some(lighting_layout),
+            Some(material_layout),
+        ],
         immediate_size: 0,
     });
     device.create_render_pipeline(&RenderPipelineDescriptor {
@@ -83,10 +88,227 @@ pub(crate) fn create_mesh_pipeline(
 mod tests {
 
     use super::*;
+
     use crate::geometry::{QUAD_INDICES, QUAD_VERTICES};
+    use crate::lighting::{AmbientLight, DirectionalLight, LightingBinding, SceneLighting};
+    use crate::material::{Material, MaterialBinding};
     use crate::mesh::Mesh;
     use crate::shader::create_mesh_shader;
     use crate::uniform::TransformBinding;
+
+    async fn render_lighting_pixel(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        lighting: SceneLighting,
+        material: Material,
+    ) -> [u8; 4] {
+        const WIDTH: u32 = 64;
+        const HEIGHT: u32 = 64;
+        const BYTES_PER_ROW: u32 = WIDTH * 4;
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+
+        let shader = create_mesh_shader(device);
+
+        // Create resource layouts.
+        let transform_layout = TransformBinding::create_layout(device);
+
+        let lighting_layout = LightingBinding::create_layout(device);
+
+        let material_layout = MaterialBinding::create_layout(device);
+
+        // Create resource bindings.
+        let transform_binding = TransformBinding::new(device, &transform_layout);
+
+        let lighting_binding = LightingBinding::new(device, &lighting_layout, lighting);
+
+        let material_binding = MaterialBinding::new(device, &material_layout, material);
+
+        let pipeline = create_mesh_pipeline(
+            device,
+            &shader,
+            format,
+            &transform_layout,
+            &lighting_layout,
+            &material_layout,
+        );
+
+        // Identity transformation and frontal camera.
+        transform_binding.update(
+            queue,
+            glam::Mat4::IDENTITY,
+            glam::Mat4::IDENTITY,
+            glam::Mat4::IDENTITY,
+        );
+
+        lighting_binding.update(queue, lighting, [0.0, 0.0, 5.0]);
+
+        // White quad facing +Z.
+        let mut vertices = QUAD_VERTICES;
+
+        for vertex in &mut vertices {
+            vertex.color = [1.0; 3];
+            vertex.normal = [0.0, 0.0, 1.0];
+        }
+
+        let mesh = Mesh::new(device, &vertices, &QUAD_INDICES).expect("Invalid lighting test mesh");
+
+        let extent = wgpu::Extent3d {
+            width: WIDTH,
+            height: HEIGHT,
+            depth_or_array_layers: 1,
+        };
+
+        // Offscreen linear render target.
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Lighting Test Texture"),
+
+            size: extent,
+
+            mip_level_count: 1,
+            sample_count: 1,
+
+            dimension: wgpu::TextureDimension::D2,
+
+            format,
+
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+
+            view_formats: &[],
+        });
+
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let depth_buffer = DepthBuffer::new(device, WIDTH, HEIGHT);
+
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Lighting Test Readback"),
+
+            size: u64::from(BYTES_PER_ROW) * u64::from(HEIGHT),
+
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Lighting Test Encoder"),
+        });
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Lighting Test Pass"),
+
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 1.0,
+                            g: 0.0,
+                            b: 1.0,
+                            a: 1.0,
+                        }),
+
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_buffer.view(),
+
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+
+                        store: wgpu::StoreOp::Discard,
+                    }),
+
+                    stencil_ops: None,
+                }),
+
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            pass.set_pipeline(&pipeline);
+
+            pass.set_bind_group(0, transform_binding.bind_group(), &[]);
+
+            pass.set_bind_group(1, lighting_binding.bind_group(), &[]);
+
+            pass.set_bind_group(2, material_binding.bind_group(), &[]);
+
+            mesh.draw(&mut pass);
+        }
+
+        // Copy the GPU texture into a readable buffer.
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(BYTES_PER_ROW),
+                    rows_per_image: Some(HEIGHT),
+                },
+            },
+            extent,
+        );
+
+        queue.submit([encoder.finish()]);
+
+        let slice = readback.slice(..);
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            sender.send(result).expect("Readback receiver disconnected");
+        });
+
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("GPU polling failed");
+
+        receiver
+            .recv()
+            .expect("Readback callback failed")
+            .expect("Buffer mapping failed");
+
+        let data = slice
+            .get_mapped_range()
+            .expect("Failed to access mapped buffer range");
+
+        // Read the center pixel.
+        let offset = ((HEIGHT / 2) * BYTES_PER_ROW + (WIDTH / 2) * 4) as usize;
+
+        let pixel = [
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ];
+
+        drop(data);
+
+        readback.unmap();
+
+        let error = scope.pop().await;
+
+        assert!(error.is_none(), "GPU validation failed: {error:?}");
+
+        pixel
+    }
 
     #[test]
     #[ignore = "Requires a compatible GPU adapter"]
@@ -135,9 +357,26 @@ mod tests {
 
             let transform_binding = TransformBinding::new(&device, &transform_layout);
 
-            let pipeline = create_mesh_pipeline(&device, &shader, format, &transform_layout);
+            let lighting_layout = LightingBinding::create_layout(&device);
 
-            transform_binding.update(&queue, glam::Mat4::from_rotation_z(0.3));
+            let lighting_binding =
+                LightingBinding::new(&device, &lighting_layout, SceneLighting::default());
+            let material_layout = MaterialBinding::create_layout(&device);
+
+            let material_binding =
+                MaterialBinding::new(&device, &material_layout, Material::default());
+            let pipeline = create_mesh_pipeline(
+                &device,
+                &shader,
+                format,
+                &transform_layout,
+                &lighting_layout,
+                &material_layout,
+            );
+
+            let rotation = glam::Mat4::from_rotation_z(0.3);
+
+            transform_binding.update(&queue, rotation, rotation, rotation);
             let mesh = Mesh::new(&device, &QUAD_VERTICES, &QUAD_INDICES)
                 .expect("Failed to create test mesh");
 
@@ -206,8 +445,9 @@ mod tests {
                 });
 
                 pass.set_pipeline(&pipeline);
-
                 pass.set_bind_group(0, transform_binding.bind_group(), &[]);
+                pass.set_bind_group(1, lighting_binding.bind_group(), &[]);
+                pass.set_bind_group(2, material_binding.bind_group(), &[]);
 
                 mesh.draw(&mut pass);
             }
@@ -257,22 +497,37 @@ mod tests {
 
             let layout = TransformBinding::create_layout(&device);
 
-            let pipeline = create_mesh_pipeline(&device, &shader, format, &layout);
+            let lighting_layout = LightingBinding::create_layout(&device);
+
+            let lighting_binding =
+                LightingBinding::new(&device, &lighting_layout, SceneLighting::default());
+
+            let material_layout = MaterialBinding::create_layout(&device);
+
+            let material_binding =
+                MaterialBinding::new(&device, &material_layout, Material::default());
+
+            let pipeline = create_mesh_pipeline(
+                &device,
+                &shader,
+                format,
+                &layout,
+                &lighting_layout,
+                &material_layout,
+            );
 
             // Two independent uniform buffers.
             let near_binding = TransformBinding::new(&device, &layout);
 
             let far_binding = TransformBinding::new(&device, &layout);
 
-            near_binding.update(
-                &queue,
-                glam::Mat4::from_translation(glam::Vec3::new(0.0, 0.0, 0.2)),
-            );
+            let near_model = glam::Mat4::from_translation(glam::Vec3::new(0.0, 0.0, 0.2));
 
-            far_binding.update(
-                &queue,
-                glam::Mat4::from_translation(glam::Vec3::new(0.0, 0.0, 0.8)),
-            );
+            let far_model = glam::Mat4::from_translation(glam::Vec3::new(0.0, 0.0, 0.8));
+
+            near_binding.update(&queue, near_model, glam::Mat4::IDENTITY, near_model);
+
+            far_binding.update(&queue, far_model, glam::Mat4::IDENTITY, far_model);
 
             // Identical geometry, different colors.
             let mut near_vertices = QUAD_VERTICES;
@@ -361,6 +616,11 @@ mod tests {
 
                 pass.set_pipeline(&pipeline);
 
+                // Shared lighting and material.
+                pass.set_bind_group(1, lighting_binding.bind_group(), &[]);
+
+                pass.set_bind_group(2, material_binding.bind_group(), &[]);
+
                 // Draw the nearest surface first.
                 pass.set_bind_group(0, near_binding.bind_group(), &[]);
 
@@ -437,6 +697,155 @@ mod tests {
                 [0, 255, 0, 255],
                 "The nearest surface must remain visible"
             );
+        });
+    }
+    fn assert_pixel_near(actual: [u8; 4], expected: [u8; 4], tolerance: u8, scenario: &str) {
+        for channel in 0..3 {
+            assert!(
+                actual[channel].abs_diff(expected[channel]) <= tolerance,
+                "{scenario}: channel {channel}, \
+             expected {expected:?}, got {actual:?}"
+            );
+        }
+
+        assert_eq!(actual[3], expected[3], "{scenario}: incorrect alpha");
+    }
+
+    #[test]
+    #[ignore = "Requires a compatible GPU adapter"]
+    fn lighting_models_render_expected_pixels() {
+        pollster::block_on(async {
+            let instance = wgpu::Instance::default();
+
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    apply_limit_buckets: false,
+
+                    power_preference: wgpu::PowerPreference::LowPower,
+
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                })
+                .await
+                .expect("No compatible GPU adapter");
+
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    label: Some("Lighting Test Device"),
+                    ..Default::default()
+                })
+                .await
+                .expect("Failed to create device");
+
+            let dark_ambient = AmbientLight {
+                color: [1.0; 3],
+                intensity: 0.0,
+            };
+
+            let dark_scene = SceneLighting {
+                ambient: dark_ambient,
+
+                directional: DirectionalLight::default(),
+            };
+
+            let ambient_scene = SceneLighting {
+                ambient: AmbientLight {
+                    color: [1.0; 3],
+                    intensity: 0.25,
+                },
+
+                ..dark_scene
+            };
+
+            let frontal_scene = SceneLighting {
+                directional: DirectionalLight::new([0.0, 0.0, -1.0], [1.0; 3], 0.5),
+
+                ..dark_scene
+            };
+
+            let opposite_scene = SceneLighting {
+                directional: DirectionalLight::new([0.0, 0.0, 1.0], [1.0; 3], 1.0),
+
+                ..dark_scene
+            };
+
+            let angled_scene = SceneLighting {
+                directional: DirectionalLight::new([-0.916_515_1, 0.0, -0.4], [1.0; 3], 1.0),
+
+                ..dark_scene
+            };
+
+            let toon_material = Material {
+                specular_strength: 0.0,
+                rim_strength: 0.0,
+
+                ..Material::TOON
+            };
+
+            let specular_material = Material {
+                specular_strength: 0.5,
+                shininess: 16.0,
+
+                ..Material::MATTE
+            };
+
+            let tinted_material = Material {
+                base_color: [0.25, 0.5, 1.0],
+
+                ..Material::UNLIT
+            };
+
+            let cases = [
+                ("Ambient", ambient_scene, Material::MATTE, [64, 64, 64, 255]),
+                (
+                    "Lambert frontal",
+                    frontal_scene,
+                    Material::MATTE,
+                    [128, 128, 128, 255],
+                ),
+                (
+                    "Lambert opposite",
+                    opposite_scene,
+                    Material::MATTE,
+                    [0, 0, 0, 255],
+                ),
+                (
+                    "Unlit in darkness",
+                    dark_scene,
+                    Material::UNLIT,
+                    [255, 255, 255, 255],
+                ),
+                (
+                    "Lambert angled",
+                    angled_scene,
+                    Material::MATTE,
+                    [102, 102, 102, 255],
+                ),
+                (
+                    "Toon quantization",
+                    angled_scene,
+                    toon_material,
+                    [128, 128, 128, 255],
+                ),
+                (
+                    "Blinn-Phong specular",
+                    frontal_scene,
+                    specular_material,
+                    [191, 191, 191, 255],
+                ),
+                (
+                    "Tinted material",
+                    dark_scene,
+                    tinted_material,
+                    [64, 128, 255, 255],
+                ),
+            ];
+
+            for (name, lighting, material, expected) in cases {
+                let pixel = render_lighting_pixel(&device, &queue, lighting, material).await;
+
+                assert_pixel_near(pixel, expected, 1, name);
+            }
         });
     }
 }

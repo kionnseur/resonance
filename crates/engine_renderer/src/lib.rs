@@ -3,6 +3,8 @@ mod demo_scene;
 mod depth;
 mod error;
 mod geometry;
+mod lighting;
+mod material;
 mod mesh;
 mod outcome;
 mod pipeline;
