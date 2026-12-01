@@ -6,3 +6,9 @@ version.workspace = true
 [dependencies]
 wgpu = "30.0.2"
 winit.workspace = true
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.34.3"
+
+[dev-dependencies]
+pollster.workspace = true
+naga = { version = "30.0.2", features = ["wgsl-in"] }

@@ -1,3 +1,10 @@
+use crate::geometry::{QUAD_INDICES, QUAD_VERTICES};
+use crate::transform::demo_transform;
+use crate::uniform::TransformBinding;
+
+use crate::mesh::Mesh;
+use crate::pipeline::create_triangle_pipeline;
+use crate::shader::create_triangle_shader;
 use std::time::Instant;
 
 use crate::RenderOutcome;
@@ -20,6 +27,14 @@ pub struct Renderer {
     adapter: Adapter,
     device: Device,
     queue: Queue,
+
+    triangle_shader: wgpu::ShaderModule,
+    triangle_pipeline: wgpu::RenderPipeline,
+
+    quad_mesh: Mesh,
+
+    transform_binding: TransformBinding,
+    animation_start: Instant,
 
     config: SurfaceConfiguration,
     surface_ready: bool,
@@ -50,27 +65,45 @@ impl Renderer {
                 label: Some("Resonance Graphics Device"),
 
                 required_features: wgpu::Features::empty(),
-
                 required_limits: wgpu::Limits::default(),
 
                 ..Default::default()
             })
             .await?;
 
+        let triangle_shader = create_triangle_shader(&device);
+        let quad_mesh = Mesh::new(&device, &QUAD_VERTICES, &QUAD_INDICES)
+            .expect("Built-in quad geometry must be valid");
         let config = Self::create_surface_config(&surface, &adapter, size.width, size.height)?;
-        let surface_ready = size.width > 0 && size.height > 0;
 
+        let surface_ready = size.width > 0 && size.height > 0;
+        let transform_binding = TransformBinding::new(&device);
+
+        let triangle_pipeline = create_triangle_pipeline(
+            &device,
+            &triangle_shader,
+            config.format,
+            transform_binding.layout(),
+        );
         if surface_ready {
             surface.configure(&device, &config);
         }
+
         // 5. Build the renderer.
         Ok(Self {
             instance,
             window,
+
             surface,
             adapter,
             device,
             queue,
+
+            triangle_shader,
+            triangle_pipeline,
+            quad_mesh,
+            transform_binding,
+            animation_start: Instant::now(),
             config,
             surface_ready,
             stats: RenderStats::default(),
@@ -106,12 +139,29 @@ impl Renderer {
 
         let surface_ready = size.width > 0 && size.height > 0;
 
+        // Rebuild the pipeline only if the target format changes.
+        let new_pipeline = if config.format != self.config.format {
+            Some(create_triangle_pipeline(
+                &self.device,
+                &self.triangle_shader,
+                config.format,
+                self.transform_binding.layout(),
+            ))
+        } else {
+            None
+        };
+
         if surface_ready {
             surface.configure(&self.device, &config);
         }
 
         self.surface = surface;
         self.config = config;
+
+        if let Some(pipeline) = new_pipeline {
+            self.triangle_pipeline = pipeline;
+        }
+
         self.surface_ready = surface_ready;
 
         Ok(())
@@ -204,7 +254,9 @@ impl Renderer {
         println!("Max buffer size: {} bytes", limits.max_buffer_size,);
 
         println!("Enabled features: {:?}", self.device.features(),);
+        println!("Mesh vertices: {}", self.quad_mesh.vertex_count(),);
 
+        println!("Mesh indices: {}", self.quad_mesh.index_count(),);
         println!("=====================================");
         println!();
     }
@@ -234,6 +286,8 @@ impl Renderer {
             return Ok(RenderOutcome::Skipped);
         }
 
+        // 1. Acquire the current surface texture.
+
         let (frame, suboptimal) = match self.surface.get_current_texture() {
             CurrentSurfaceTexture::Success(frame) => (frame, false),
 
@@ -260,9 +314,13 @@ impl Renderer {
             }
         };
 
+        // 2. Create the texture view.
+
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+
+        // 3. Create the command encoder.
 
         let mut encoder = self
             .device
@@ -270,8 +328,10 @@ impl Renderer {
                 label: Some("Main Command Encoder"),
             });
 
+        // 4. Record the main render pass.
+
         {
-            let _render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Main Render Pass"),
 
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -297,13 +357,32 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            let elapsed_seconds = self.animation_start.elapsed().as_secs_f32();
+
+            let transform = demo_transform(elapsed_seconds, self.config.width, self.config.height);
+
+            self.transform_binding.update(&self.queue, transform);
+            // Select the graphics pipeline.
+
+            render_pass.set_pipeline(&self.triangle_pipeline);
+
+            render_pass.set_bind_group(0, self.transform_binding.bind_group(), &[]);
+
+            self.quad_mesh.draw(&mut render_pass);
+            self.quad_mesh.draw(&mut render_pass);
         }
+
+        // 5. Submit the recorded commands.
 
         self.queue.submit([encoder.finish()]);
 
         drop(view);
 
+        // 6. Present the rendered frame.
+
         self.queue.present(frame);
+
+        // 7. Handle a suboptimal surface.
 
         if suboptimal {
             self.reconfigure_surface();
@@ -315,6 +394,7 @@ impl Renderer {
 
         Ok(RenderOutcome::Presented)
     }
+
     pub fn stats(&self) -> &RenderStats {
         &self.stats
     }
