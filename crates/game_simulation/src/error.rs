@@ -1,5 +1,7 @@
 use std::fmt;
 
+use engine_core::{scene::SceneError, spatial::HierarchyError};
+
 use crate::PlayerId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7,6 +9,8 @@ pub enum SimulationError {
     PlayerAlreadyExists(PlayerId),
     UnknownPlayer(PlayerId),
     InvalidMovement,
+    Hierarchy(HierarchyError),
+    Scene(SceneError),
     PlayerLimitReached,
     MissingPlayerComponents(PlayerId),
 }
@@ -21,6 +25,9 @@ impl fmt::Display for SimulationError {
             Self::UnknownPlayer(id) => {
                 write!(f, "Unknown player {}", id.id())
             }
+
+            Self::Scene(error) => write!(f, "Scene operation failed: {error}"),
+            Self::Hierarchy(error) => write!(f, "Spatial propagation failed: {error}"),
 
             Self::InvalidMovement => {
                 write!(f, "Invalid movement command")
@@ -37,4 +44,12 @@ impl fmt::Display for SimulationError {
     }
 }
 
-impl std::error::Error for SimulationError {}
+impl std::error::Error for SimulationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Hierarchy(error) => Some(error),
+            Self::Scene(error) => Some(error),
+            _ => None,
+        }
+    }
+}

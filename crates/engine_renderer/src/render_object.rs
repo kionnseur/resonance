@@ -14,7 +14,7 @@ pub(crate) struct RenderObject {
     transform_binding: TransformBinding,
     material: Arc<MaterialBinding>,
     mesh: Arc<Mesh>,
-    local: Option<(Mat4, Mat3)>,
+    affine: Option<(Mat4, Mat3)>,
 }
 
 impl RenderObject {
@@ -30,25 +30,28 @@ impl RenderObject {
             transform_binding: TransformBinding::new(device, layout),
             material,
             mesh,
-            local: None,
+            affine: None,
         }
     }
-    pub(crate) fn with_local_matrix(
+    pub(crate) fn with_affine_matrix(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        transform: Transform,
         mesh: Arc<Mesh>,
         material: Arc<MaterialBinding>,
-        local: (Mat4, Mat3),
+        affine: (Mat4, Mat3),
     ) -> Self {
-        let mut object = Self::new(device, layout, transform, mesh, material);
-        object.local = Some(local);
+        let mut object = Self::new(device, layout, Transform::default(), mesh, material);
+        object.affine = Some(affine);
         object
     }
 
+    pub(crate) fn set_affine_matrix(&mut self, affine: (Mat4, Mat3)) {
+        self.affine = Some(affine);
+    }
+
     fn model_matrix(&self) -> Mat4 {
-        let root = self.transform.matrix();
-        self.local.map_or(root, |(local, _)| root * local)
+        self.affine
+            .map_or_else(|| self.transform.matrix(), |(model, _)| model)
     }
 
     pub(crate) fn mesh(&self) -> &Mesh {
@@ -64,10 +67,9 @@ impl RenderObject {
 
         let mvp = view_projection * model;
 
-        let root_normal = self.transform.normal_matrix();
         let normal_matrix = Mat4::from_mat3(
-            self.local
-                .map_or(root_normal, |(_, normal)| root_normal * normal),
+            self.affine
+                .map_or_else(|| self.transform.normal_matrix(), |(_, normal)| normal),
         );
 
         self.transform_binding

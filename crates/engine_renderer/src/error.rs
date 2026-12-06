@@ -95,6 +95,7 @@ pub enum RendererError {
     SurfaceValidation,
     Texture(TextureError),
     ModelImport(String),
+    SceneInstance(String),
 }
 
 impl fmt::Display for RendererError {
@@ -120,6 +121,7 @@ impl fmt::Display for RendererError {
                 write!(f, "Surface acquisition validation failed")
             }
             Self::ModelImport(error) => write!(f, "Model import error: {error}"),
+            Self::SceneInstance(error) => write!(f, "Scene instance error: {error}"),
             Self::Texture(error) => {
                 write!(f, "Texture error: {error}")
             }
@@ -134,7 +136,10 @@ impl Error for RendererError {
             Self::RequestAdapter(error) => Some(error),
             Self::RequestDevice(error) => Some(error),
             Self::Texture(error) => Some(error),
-            Self::UnsupportedSurface | Self::SurfaceValidation | Self::ModelImport(_) => None,
+            Self::UnsupportedSurface
+            | Self::SurfaceValidation
+            | Self::ModelImport(_)
+            | Self::SceneInstance(_) => None,
         }
     }
 }

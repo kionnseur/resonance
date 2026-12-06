@@ -20,8 +20,10 @@ use crate::{
 pub struct ResonanceGame {
     simulation: GameSimulation,
     local_player: PlayerId,
+    demo_scene: Option<engine_core::scene::SceneId>,
 
     renderer: Option<Renderer>,
+    extraction: crate::render_extraction::RenderExtraction,
     actions: ActionMap<GameAction>,
     input_context: InputContext,
 
@@ -39,10 +41,16 @@ impl ResonanceGame {
             .spawn_player(local_player, Position::default())
             .expect("Failed to spawn local player");
 
+        let demo_scene = simulation
+            .load_demo_scene()
+            .expect("Failed to load demo environment");
+
         Self {
             simulation,
             local_player,
+            demo_scene: Some(demo_scene),
             renderer: None,
+            extraction: Default::default(),
             actions: default_bindings(),
             input_context: InputContext::default(),
 
@@ -60,6 +68,41 @@ impl ResonanceGame {
             };
 
             println!("Input context changed to: {:?}", self.input_context);
+        }
+    }
+
+    fn update_demo(&mut self, input: &InputState) {
+        if self.input_context != InputContext::Exploration {
+            return;
+        }
+        if input.just_pressed(Key::Enter) {
+            if let Some(scene) = self.demo_scene {
+                let removed = self
+                    .simulation
+                    .unload_scene(scene)
+                    .expect("Failed to unload demo");
+                self.demo_scene = None;
+                println!("[Scene] Unloaded {removed} entities");
+            } else {
+                self.demo_scene = Some(
+                    self.simulation
+                        .load_demo_scene()
+                        .expect("Failed to load demo"),
+                );
+                println!("[Scene] Loaded dynamic demo");
+            }
+        }
+        if let Some(scene) = self.demo_scene {
+            if self.actions.just_pressed(&GameAction::Interact, input) {
+                self.simulation
+                    .toggle_demo_attachment(scene)
+                    .expect("Failed to reparent demo child");
+            }
+            if input.just_pressed(Key::F) {
+                self.simulation
+                    .toggle_demo_satellite(scene)
+                    .expect("Failed to toggle demo satellite");
+            }
         }
     }
 
@@ -226,6 +269,17 @@ impl ResonanceGame {
             stats.failed(),
         );
 
+        let spatial = self.simulation.propagation_stats();
+        let (valid, total) = renderer.world_bounds_counts();
+        println!(
+            "[Scene] {} scenes | {} instances | bounds {valid}/{total} | last tick: {} visited, {} recomputed, {} reused, {} written",
+            self.simulation.scenes().len(),
+            renderer.model_instance_count(),
+            spatial.visited,
+            spatial.recomputed,
+            spatial.reused,
+            spatial.written
+        );
         renderer.reset_stats();
 
         self.last_render_report = Instant::now();
@@ -235,10 +289,12 @@ impl ResonanceGame {
 impl Application for ResonanceGame {
     fn on_start(&mut self) {
         println!("[Game] Resonance started");
+        println!("[Demo] Enter: load/unload | E: detach/attach | F: spawn/despawn satellite");
     }
 
     fn on_fixed_update(&mut self, dt: Duration, input: &InputState) {
         self.update_input_context(input);
+        self.update_demo(input);
 
         let command = self.movement_command(input);
 
@@ -247,7 +303,9 @@ impl Application for ResonanceGame {
             .expect("Failed to apply local player command");
 
         self.update_camera(dt, input);
-        self.simulation.update(dt);
+        self.simulation
+            .update(dt)
+            .expect("Spatial propagation failed");
 
         self.log_simulation_state();
     }
@@ -256,6 +314,16 @@ impl Application for ResonanceGame {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
+
+        if let Err(error) = self
+            .extraction
+            .sync(renderer, &self.simulation.render_items())
+        {
+            eprintln!("[Render extraction] {error}");
+            self.renderer = None;
+            self.extraction = Default::default();
+            return;
+        }
 
         let clear_color = match self.input_context {
             InputContext::Exploration => [0.015, 0.04, 0.08, 1.0],
@@ -278,6 +346,7 @@ impl Application for ResonanceGame {
                 eprintln!("[Renderer] Rendering disabled");
 
                 self.renderer = None;
+                self.extraction = Default::default();
                 return;
             }
         }
@@ -293,6 +362,7 @@ impl Application for ResonanceGame {
     fn on_shutdown(&mut self) {
         println!("[Game] Resonance stopped");
         self.renderer = None;
+        self.extraction = Default::default();
     }
 
     fn cursor_mode(&self) -> CursorMode {
@@ -304,11 +374,23 @@ impl Application for ResonanceGame {
     fn on_window_created(&mut self, window: Arc<Window>) {
         println!("[Client] Initializing renderer");
 
-        let renderer =
-            pollster::block_on(Renderer::new(window)).expect("Failed to initialize renderer");
+        let mut renderer =
+            pollster::block_on(Renderer::new_empty(window)).expect("Failed to initialize renderer");
 
         renderer.print_info();
 
+        let mut extraction = crate::render_extraction::RenderExtraction::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/models/demo_pyramid.glb");
+        extraction
+            .register(&mut renderer, game_simulation::PLAYER_MODEL, &path)
+            .expect("Failed to register player model");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/models/demo_composite.glb");
+        extraction
+            .register(&mut renderer, game_simulation::DEMO_MODEL, &path)
+            .expect("Failed to register demo model");
+        self.extraction = extraction;
         self.renderer = Some(renderer);
         self.last_render_report = Instant::now();
         println!("[Client] Renderer initialized");
@@ -486,5 +568,24 @@ mod tests {
 
         assert_eq!(player.position.x, 1.0);
         assert_eq!(player.velocity, Velocity::default());
+    }
+
+    #[test]
+    fn demo_commands_use_key_transitions_and_preserve_player() {
+        let mut game = ResonanceGame::new();
+        let mut input = InputState::default();
+        assert_eq!(game.simulation.render_items().len(), 5);
+        input.press(Key::F);
+        game.on_fixed_update(DT, &input);
+        assert_eq!(game.simulation.render_items().len(), 6);
+        input.clear_transitions();
+        game.on_fixed_update(DT, &input);
+        assert_eq!(game.simulation.render_items().len(), 6);
+        input.release(Key::F);
+        input.press(Key::Enter);
+        game.on_fixed_update(DT, &input);
+        assert_eq!(game.simulation.render_items().len(), 1);
+        assert!(game.demo_scene.is_none());
+        assert_eq!(game.simulation.player_count(), 1);
     }
 }

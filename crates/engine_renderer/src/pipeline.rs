@@ -427,12 +427,15 @@ mod tests {
                 crate::gltf_import::load(&device, &queue, &material_layout, &mut cache, &path)
                     .unwrap();
             let instance = crate::model::ModelInstance::new(
+                &device,
+                &transform_layout,
                 Arc::new(model),
-                crate::transform::Transform::default(),
-            );
-            let imported = instance.render_objects(&device, &transform_layout).unwrap();
+                glam::Mat4::IDENTITY,
+            )
+            .unwrap();
+            let imported = instance.objects();
             assert_eq!(imported.len(), 3);
-            for object in &imported {
+            for object in imported {
                 object.update_uniform(&queue, glam::Mat4::IDENTITY);
             }
 
@@ -503,7 +506,7 @@ mod tests {
                 pass.set_bind_group(2, material_binding.bind_group(), &[]);
                 wide_mesh.draw(&mut pass);
                 mesh.draw(&mut pass);
-                for object in &imported {
+                for object in imported {
                     pass.set_bind_group(0, object.bind_group(), &[]);
                     pass.set_bind_group(2, object.material_bind_group(), &[]);
                     object.mesh().draw(&mut pass);

@@ -7,7 +7,7 @@ version.workspace = true
 wgpu = "31.0.1"
 winit.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
-glam = "0.34.3"
+glam.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 
 gltf = "1.4.1"

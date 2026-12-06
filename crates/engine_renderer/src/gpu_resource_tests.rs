@@ -442,9 +442,7 @@ fn mesh_cache_shares_and_recreates_resources() {
 #[test]
 #[ignore = "Requires a compatible GPU adapter"]
 fn imported_model_instances_share_meshes_and_keep_world_bounds() {
-    use crate::{
-        gltf_import, model::ModelInstance, transform::Transform, uniform::TransformBinding,
-    };
+    use crate::{gltf_import, model::ModelInstance, uniform::TransformBinding};
     use glam::Vec3;
     pollster::block_on(async {
         let (device, queue) = create_test_device().await;
@@ -457,21 +455,27 @@ fn imported_model_instances_share_meshes_and_keep_world_bounds() {
         let model = Arc::new(
             gltf_import::load(&device, &queue, &material_layout, &mut cache, &path).unwrap(),
         );
-        let a = ModelInstance::new(Arc::clone(&model), Transform::default());
+        let a = ModelInstance::new(
+            &device,
+            &transform_layout,
+            Arc::clone(&model),
+            glam::Mat4::IDENTITY,
+        )
+        .unwrap();
         let b = ModelInstance::new(
+            &device,
+            &transform_layout,
             model,
-            Transform {
-                translation: Vec3::new(10.0, 0.0, 0.0),
-                ..Transform::default()
-            },
-        );
-        let first = a.render_objects(&device, &transform_layout).unwrap();
-        let second = b.render_objects(&device, &transform_layout).unwrap();
+            glam::Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+        )
+        .unwrap();
+        let first = a.objects();
+        let second = b.objects();
         assert_eq!(first.len(), 3);
         assert_eq!(second.len(), 3);
         assert_eq!(cache.live_mesh_count(), 2);
         assert!(std::ptr::eq(first[0].mesh(), first[2].mesh()));
-        for (x, y) in first.iter().zip(&second) {
+        for (x, y) in first.iter().zip(second) {
             assert!(std::ptr::eq(x.mesh(), y.mesh()));
             let local = x.world_bounds().unwrap();
             let moved = y.world_bounds().unwrap();
@@ -482,5 +486,62 @@ fn imported_model_instances_share_meshes_and_keep_world_bounds() {
         queue.submit([]);
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         assert!(scope.pop().await.is_none());
+    });
+}
+
+#[test]
+#[ignore = "Requires a compatible GPU adapter"]
+fn dynamic_model_pose_preserves_bindings_and_shared_resources() {
+    use crate::{gltf_import, model::ModelInstance, uniform::TransformBinding};
+    use glam::{Mat4, Vec3};
+
+    pollster::block_on(async {
+        let (device, queue) = create_test_device().await;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut cache = ResourceCache::new();
+        let material_layout = MaterialBinding::create_layout(&device);
+        let layout = TransformBinding::create_layout(&device);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/models/demo_composite.glb");
+        let model = Arc::new(
+            gltf_import::load(&device, &queue, &material_layout, &mut cache, &path).unwrap(),
+        );
+        assert_eq!(model.nodes().len(), 4);
+        let mut a =
+            ModelInstance::new(&device, &layout, Arc::clone(&model), Mat4::IDENTITY).unwrap();
+        let b = ModelInstance::new(&device, &layout, Arc::clone(&model), Mat4::IDENTITY).unwrap();
+        let original = a.objects()[0].world_bounds().unwrap();
+        let binding = std::ptr::from_ref(a.objects()[0].bind_group());
+        a.set_root(Mat4::from_translation(Vec3::X * 5.0)).unwrap();
+        assert_eq!(binding, std::ptr::from_ref(a.objects()[0].bind_group()));
+        assert!(std::ptr::eq(a.objects()[0].mesh(), b.objects()[0].mesh()));
+        let moved = a.objects()[0].world_bounds().unwrap();
+        assert!((moved.aabb.min[0] - original.aabb.min[0] - 5.0).abs() < 1e-5);
+        assert_eq!(b.objects()[0].world_bounds().unwrap(), original);
+        assert!(a.set_root(Mat4::from_scale(Vec3::ZERO)).is_err());
+        assert_eq!(a.objects()[0].world_bounds().unwrap(), moved);
+        let root = model
+            .nodes()
+            .iter()
+            .position(|node| node.parent.is_none())
+            .unwrap();
+        a.set_node_local(root, Mat4::from_translation(Vec3::Y * 2.0))
+            .unwrap();
+        assert_ne!(a.objects()[0].world_bounds().unwrap(), moved);
+        assert_eq!(b.objects()[0].world_bounds().unwrap(), original);
+        assert_eq!(binding, std::ptr::from_ref(a.objects()[0].bind_group()));
+        for object in a.objects() {
+            object.update_uniform(&queue, Mat4::IDENTITY);
+        }
+        queue.submit([]);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert!(scope.pop().await.is_none());
+        let weak = Arc::downgrade(&model);
+        drop(model);
+        drop(a);
+        assert!(weak.upgrade().is_some());
+        drop(b);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(cache.live_mesh_count(), 0);
     });
 }

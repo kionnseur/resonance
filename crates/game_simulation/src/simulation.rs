@@ -2,10 +2,17 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use engine_core::ecs::{Entity, Schedule, World};
+use engine_core::scene::{SceneId, SceneRegistry};
 
-use engine_core::spatial::{Position, Velocity};
+use crate::demo;
+use engine_core::representation::{ModelAppearance, RenderItem, extract_render_items};
+use engine_core::spatial::PropagationStats;
+use engine_core::spatial::{
+    GlobalTransform, HierarchyError, LocalTransform, Position, TransformPropagation, Velocity,
+    despawn_preserving_children,
+};
+use glam::Vec3;
 
-use engine_core::systems::movement_system;
 use engine_core::time::Tick;
 
 use crate::SimulationConfig;
@@ -18,6 +25,9 @@ pub struct GameSimulation {
     tick: Tick,
     world: World,
     schedule: Schedule,
+    propagation: TransformPropagation,
+    scenes: SceneRegistry,
+    propagation_stats: PropagationStats,
 
     players: HashMap<PlayerId, Entity>,
     config: SimulationConfig,
@@ -39,12 +49,14 @@ impl GameSimulation {
         let mut schedule = Schedule::new();
 
         schedule.add_system(player_movement_system);
-        schedule.add_system(movement_system);
 
         Self {
             tick: Tick::default(),
             world: World::new(),
             schedule,
+            propagation: TransformPropagation::new(),
+            scenes: SceneRegistry::new(),
+            propagation_stats: PropagationStats::default(),
             players: HashMap::new(),
             config,
         }
@@ -76,9 +88,14 @@ impl GameSimulation {
             return Err(SimulationError::PlayerLimitReached);
         }
 
+        let local = LocalTransform::from_translation(Vec3::new(position.x, position.y, position.z))
+            .map_err(HierarchyError::from)
+            .map_err(SimulationError::Hierarchy)?;
         let entity = self.world.spawn((
             Player { id },
-            position,
+            local,
+            GlobalTransform::from_root(local),
+            ModelAppearance(crate::PLAYER_MODEL),
             Velocity::default(),
             MovementIntent::default(),
             MovementSpeed::default(),
@@ -96,9 +113,7 @@ impl GameSimulation {
             .copied()
             .ok_or(SimulationError::UnknownPlayer(id))?;
 
-        self.world
-            .despawn(entity)
-            .map_err(|_| SimulationError::UnknownPlayer(id))?;
+        despawn_preserving_children(&mut self.world, entity).map_err(SimulationError::Hierarchy)?;
 
         self.players.remove(&id);
 
@@ -149,10 +164,16 @@ impl GameSimulation {
         let mut players = Vec::with_capacity(self.players.len());
 
         for (&id, &entity) in &self.players {
-            let position = *self
+            let translation = self
                 .world
-                .get::<&Position>(entity)
-                .map_err(|_| SimulationError::MissingPlayerComponents(id))?;
+                .get::<&GlobalTransform>(entity)
+                .map_err(|_| SimulationError::MissingPlayerComponents(id))?
+                .translation();
+            let position = Position {
+                x: translation.x,
+                y: translation.y,
+                z: translation.z,
+            };
 
             let velocity = *self
                 .world
@@ -174,9 +195,49 @@ impl GameSimulation {
         })
     }
 
-    pub fn update(&mut self, dt: Duration) {
+    /// Load a CPU-only demonstration scene. Players remain persistent roots.
+    pub fn load_demo_scene(&mut self) -> Result<SceneId, SimulationError> {
+        demo::load(&mut self.world, &mut self.scenes)
+    }
+
+    pub fn toggle_demo_attachment(&mut self, scene: SceneId) -> Result<(), SimulationError> {
+        demo::toggle_attachment(&mut self.world, &self.scenes, scene)
+    }
+
+    pub fn toggle_demo_satellite(&mut self, scene: SceneId) -> Result<(), SimulationError> {
+        demo::toggle_satellite(&mut self.world, &self.scenes, scene)
+    }
+
+    pub fn propagation_stats(&self) -> PropagationStats {
+        self.propagation_stats
+    }
+
+    pub fn unload_scene(&mut self, scene: SceneId) -> Result<usize, SimulationError> {
+        self.scenes
+            .unload(&mut self.world, scene)
+            .map_err(SimulationError::Scene)
+    }
+
+    pub fn scenes(&self) -> &SceneRegistry {
+        &self.scenes
+    }
+
+    pub fn render_items(&self) -> Vec<RenderItem> {
+        extract_render_items(&self.world)
+    }
+
+    pub fn update(&mut self, dt: Duration) -> Result<(), SimulationError> {
         self.schedule.run(&mut self.world, dt);
+        engine_core::systems::local_movement_system(&mut self.world, dt)
+            .map_err(HierarchyError::from)
+            .map_err(SimulationError::Hierarchy)?;
+        demo::animate(&mut self.world, dt).map_err(SimulationError::Hierarchy)?;
+        self.propagation_stats = self
+            .propagation
+            .propagate(&mut self.world)
+            .map_err(SimulationError::Hierarchy)?;
         self.tick.advance();
+        Ok(())
     }
 }
 

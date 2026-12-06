@@ -1,6 +1,7 @@
 mod command;
 mod components;
 mod config;
+mod demo;
 mod error;
 mod player;
 mod simulation;
@@ -15,3 +16,11 @@ pub use error::SimulationError;
 pub use player::{Player, PlayerId};
 pub use simulation::GameSimulation;
 pub use snapshot::{PlayerSnapshot, WorldSnapshot};
+
+/// Logical asset key shared by simulation and client.
+pub const PLAYER_MODEL: engine_core::representation::ModelAssetId =
+    engine_core::representation::ModelAssetId(1);
+
+/// Logical asset used by the dynamic demonstration scene.
+pub const DEMO_MODEL: engine_core::representation::ModelAssetId =
+    engine_core::representation::ModelAssetId(2);

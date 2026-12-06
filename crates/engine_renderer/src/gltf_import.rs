@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::model::{Model, ModelPrimitive};
+use crate::model::{Model, ModelNode, ModelPrimitive};
 use glam::Mat4;
 
 use crate::{
@@ -192,12 +192,16 @@ pub(crate) fn load(
         .default_scene()
         .or_else(|| document.scenes().next())
         .ok_or_else(|| invalid("Model has no scene"))?;
-    let mut stack: Vec<_> = scene.nodes().map(|node| (node, Mat4::IDENTITY)).collect();
+    let mut stack: Vec<_> = scene
+        .nodes()
+        .map(|node| (node, None, Mat4::IDENTITY))
+        .collect();
     stack.reverse();
     let mut visited = HashSet::new();
     let mut mesh_resources: HashMap<usize, Vec<ImportedPrimitive>> = HashMap::new();
     let mut result = Vec::new();
-    while let Some((node, parent)) = stack.pop() {
+    let mut nodes = Vec::new();
+    while let Some((node, parent_index, parent)) = stack.pop() {
         if !visited.insert(node.index()) {
             return Err(invalid("Repeated or cyclic scene node"));
         }
@@ -206,9 +210,21 @@ pub(crate) fn load(
         }
         let local = Mat4::from_cols_array_2d(&node.transform().matrix());
         let world = parent * local;
-        let normal = crate::model::checked_normal_matrix(world)?;
+        crate::model::checked_normal_matrix(local)?;
+        crate::model::checked_normal_matrix(world)?;
+        let node_index = nodes.len();
+        nodes.push(ModelNode {
+            source_index: node.index(),
+            parent: parent_index,
+            local,
+        });
         let children: Vec<_> = node.children().collect();
-        stack.extend(children.into_iter().rev().map(|child| (child, world)));
+        stack.extend(
+            children
+                .into_iter()
+                .rev()
+                .map(|child| (child, Some(node_index), world)),
+        );
         let Some(mesh) = node.mesh() else { continue };
         let mesh_index = mesh.index();
         let resources = match mesh_resources.entry(mesh_index) {
@@ -271,15 +287,14 @@ pub(crate) fn load(
             result.push(ModelPrimitive {
                 mesh: Arc::clone(mesh),
                 material: Arc::clone(material),
-                local: world,
-                normal,
+                node: node_index,
             });
         }
     }
     if result.is_empty() {
         return Err(invalid("Model contains no primitives"));
     }
-    Ok(Model::new(result))
+    Ok(Model::new(nodes, result))
 }
 
 #[cfg(test)]

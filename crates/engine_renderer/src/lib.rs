@@ -29,6 +29,7 @@ mod transform;
 mod uniform;
 
 pub use error::{RendererError, TextureError};
+pub use model::{ModelId, ModelInstanceId, ModelNode};
 pub use outcome::RenderOutcome;
 pub use renderer::Renderer;
 pub use stats::RenderStats;

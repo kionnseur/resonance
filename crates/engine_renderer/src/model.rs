@@ -4,61 +4,147 @@ use glam::{Mat3, Mat4};
 
 use crate::{
     error::RendererError, material::MaterialBinding, mesh::Mesh, render_object::RenderObject,
-    transform::Transform,
 };
+
+/// Renderer-local model resource identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModelId(pub(crate) u64);
+
+/// A renderer-local instance identifier. IDs are not reused within a renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModelInstanceId(pub(crate) u64);
+
+/// Imported node metadata in parent-before-child order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelNode {
+    /// Index in the original glTF document.
+    pub source_index: usize,
+    /// Index in this model's node array, not the original glTF index.
+    pub parent: Option<usize>,
+    /// Default local matrix. Instances may override it independently.
+    pub local: Mat4,
+}
 
 pub(crate) struct ModelPrimitive {
     pub(crate) mesh: Arc<Mesh>,
     pub(crate) material: Arc<MaterialBinding>,
-    pub(crate) local: Mat4,
-    pub(crate) normal: Mat3,
+    pub(crate) node: usize,
 }
 
 pub(crate) struct Model {
+    nodes: Vec<ModelNode>,
     primitives: Vec<ModelPrimitive>,
 }
 
 impl Model {
-    pub(crate) fn new(primitives: Vec<ModelPrimitive>) -> Self {
-        Self { primitives }
+    pub(crate) fn new(nodes: Vec<ModelNode>, primitives: Vec<ModelPrimitive>) -> Self {
+        Self { nodes, primitives }
+    }
+
+    pub(crate) fn nodes(&self) -> &[ModelNode] {
+        &self.nodes
     }
 }
 
 pub(crate) struct ModelInstance {
     model: Arc<Model>,
-    transform: Transform,
+    root: Mat4,
+    locals: Vec<Mat4>,
+    objects: Vec<RenderObject>,
 }
 
 impl ModelInstance {
-    pub(crate) fn new(model: Arc<Model>, transform: Transform) -> Self {
-        Self { model, transform }
-    }
-
-    // Expand a static placement into the renderer's existing draw objects.
-    pub(crate) fn render_objects(
-        &self,
+    pub(crate) fn new(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-    ) -> Result<Vec<RenderObject>, RendererError> {
-        let root = self.transform.matrix();
-        if !self.transform.scale.is_finite() || self.transform.scale.min_element() <= 1e-6 {
-            return Err(RendererError::ModelImport("Invalid instance scale".into()));
-        }
-        self.model
+        model: Arc<Model>,
+        root: Mat4,
+    ) -> Result<Self, RendererError> {
+        let locals: Vec<_> = model.nodes.iter().map(|node| node.local).collect();
+        let matrices = Self::primitive_matrices(&model, root, &locals)?;
+        let objects = model
             .primitives
             .iter()
-            .map(|primitive| {
-                checked_normal_matrix(root * primitive.local)?;
-                Ok(RenderObject::with_local_matrix(
+            .zip(matrices)
+            .map(|(primitive, affine)| {
+                RenderObject::with_affine_matrix(
                     device,
                     layout,
-                    self.transform,
                     Arc::clone(&primitive.mesh),
                     Arc::clone(&primitive.material),
-                    (primitive.local, primitive.normal),
-                ))
+                    affine,
+                )
             })
-            .collect()
+            .collect();
+        Ok(Self {
+            model,
+            root,
+            locals,
+            objects,
+        })
+    }
+
+    fn primitive_matrices(
+        model: &Model,
+        root: Mat4,
+        locals: &[Mat4],
+    ) -> Result<Vec<(Mat4, Mat3)>, RendererError> {
+        let normal = |matrix| {
+            checked_normal_matrix(matrix).map_err(|_| {
+                RendererError::SceneInstance("Invalid, singular or mirrored transform".into())
+            })
+        };
+        normal(root)?;
+        let mut globals: Vec<(Mat4, Mat3)> = Vec::with_capacity(model.nodes.len());
+        for (node, &local) in model.nodes.iter().zip(locals) {
+            normal(local)?;
+            // Nodes are stored in parent-before-child order by the importer.
+            let parent = node.parent.map_or(root, |index| globals[index].0);
+            let global = parent * local;
+            globals.push((global, normal(global)?));
+        }
+        Ok(model
+            .primitives
+            .iter()
+            .map(|primitive| globals[primitive.node])
+            .collect())
+    }
+
+    pub(crate) fn objects(&self) -> &[RenderObject] {
+        &self.objects
+    }
+
+    pub(crate) fn set_root(&mut self, root: Mat4) -> Result<(), RendererError> {
+        if self.root == root {
+            return Ok(());
+        }
+        let matrices = Self::primitive_matrices(&self.model, root, &self.locals)?;
+        self.apply_matrices(matrices);
+        self.root = root;
+        Ok(())
+    }
+
+    pub(crate) fn set_node_local(&mut self, node: usize, local: Mat4) -> Result<(), RendererError> {
+        let current = self
+            .locals
+            .get(node)
+            .ok_or_else(|| RendererError::SceneInstance("Unknown model node".into()))?;
+        if *current == local {
+            return Ok(());
+        }
+        // Validate the entire candidate pose before changing any live draw object.
+        let mut locals = self.locals.clone();
+        locals[node] = local;
+        let matrices = Self::primitive_matrices(&self.model, self.root, &locals)?;
+        self.apply_matrices(matrices);
+        self.locals = locals;
+        Ok(())
+    }
+
+    fn apply_matrices(&mut self, matrices: Vec<(Mat4, Mat3)>) {
+        for (object, affine) in self.objects.iter_mut().zip(matrices) {
+            object.set_affine_matrix(affine);
+        }
     }
 }
 

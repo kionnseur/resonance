@@ -12,7 +12,35 @@ pub fn movement_system(world: &mut World, dt: Duration) {
         position.z += velocity.z * dt;
     }
 }
+/// Integrate velocity in parent space, preserving the affine linear part.
+/// Validate all candidate transforms before publishing any translation.
+pub fn local_movement_system(
+    world: &mut World,
+    dt: Duration,
+) -> Result<(), crate::spatial::TransformError> {
+    use crate::spatial::LocalTransform;
+    use glam::Vec3;
 
+    let dt = dt.as_secs_f32();
+    let mut updates = Vec::new();
+    for (entity, local, velocity) in world
+        .query::<(crate::ecs::Entity, &LocalTransform, &Velocity)>()
+        .iter()
+    {
+        let mut next = *local;
+        let delta = Vec3::new(velocity.x, velocity.y, velocity.z) * dt;
+        if delta != Vec3::ZERO {
+            next.set_translation(local.translation() + delta)?;
+            updates.push((entity, next));
+        }
+    }
+    for (entity, next) in updates {
+        *world
+            .get::<&mut LocalTransform>(entity)
+            .expect("collected local transform") = next;
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;

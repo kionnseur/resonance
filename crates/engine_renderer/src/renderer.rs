@@ -3,6 +3,7 @@ use crate::demo_scene::create_demo_scene;
 use crate::depth::DepthBuffer;
 use crate::lighting::{AmbientLight, DirectionalLight, LightingBinding, SceneLighting};
 use crate::material::MaterialBinding;
+use crate::model::{Model, ModelId, ModelInstance, ModelInstanceId, ModelNode};
 use crate::render_object::RenderObject;
 use crate::resource_cache::ResourceCache;
 use crate::sampler::SamplerConfig;
@@ -10,7 +11,8 @@ use crate::uniform::TransformBinding;
 
 use crate::pipeline::create_mesh_pipeline;
 use crate::shader::create_mesh_shader;
-use std::time::Instant;
+use glam::{Mat4, Quat, Vec3};
+use std::{collections::BTreeMap, path::Path, time::Instant};
 
 use crate::RenderOutcome;
 use crate::RenderStats;
@@ -56,7 +58,10 @@ pub struct Renderer {
     material_layout: wgpu::BindGroupLayout,
 
     objects: Vec<RenderObject>,
-    animation_start: Instant,
+    models: BTreeMap<ModelId, Arc<Model>>,
+    instances: BTreeMap<ModelInstanceId, ModelInstance>,
+    next_model_id: u64,
+    next_instance_id: u64,
 
     config: SurfaceConfiguration,
     surface_ready: bool,
@@ -66,6 +71,18 @@ pub struct Renderer {
 
 impl Renderer {
     pub async fn new(window: Arc<Window>) -> Result<Self, RendererError> {
+        Self::with_legacy_demo(window, true).await
+    }
+
+    /// Start with no built-in objects; the client supplies the extracted scene.
+    pub async fn new_empty(window: Arc<Window>) -> Result<Self, RendererError> {
+        Self::with_legacy_demo(window, false).await
+    }
+
+    async fn with_legacy_demo(
+        window: Arc<Window>,
+        legacy_demo: bool,
+    ) -> Result<Self, RendererError> {
         // 1. Initialize graphics backends.
         let instance = wgpu::Instance::default();
 
@@ -135,15 +152,20 @@ impl Renderer {
         };
 
         // Create the scene using shared resources.
-        let objects = create_demo_scene(
-            &device,
-            &queue,
-            &transform_layout,
-            &material_layout,
-            &mut resource_cache,
-            DEMO_TEXTURE_PATH,
-            sampler_config,
-        )?;
+        let (objects, demo_model) = if legacy_demo {
+            let (objects, model) = create_demo_scene(
+                &device,
+                &queue,
+                &transform_layout,
+                &material_layout,
+                &mut resource_cache,
+                DEMO_TEXTURE_PATH,
+                sampler_config,
+            )?;
+            (objects, Some(model))
+        } else {
+            (Vec::new(), None)
+        };
 
         // Create the mesh pipeline.
         let mesh_pipeline = create_mesh_pipeline(
@@ -161,7 +183,7 @@ impl Renderer {
         let lighting_binding = LightingBinding::new(&device, &lighting_layout, scene_lighting);
 
         // 5. Build the renderer.
-        Ok(Self {
+        let mut renderer = Self {
             camera: Camera::new(),
             instance,
             window,
@@ -177,13 +199,134 @@ impl Renderer {
             scene_lighting,
             material_layout,
             objects,
-            animation_start: Instant::now(),
+            models: BTreeMap::new(),
+            instances: BTreeMap::new(),
+            next_model_id: 0,
+            next_instance_id: 0,
             config,
             surface_ready,
             stats: RenderStats::default(),
             depth_buffer,
             resource_cache,
-        })
+        };
+        if let Some(demo_model) = demo_model {
+            let model = renderer.register_model(demo_model)?;
+            for translation in [Vec3::new(0.0, 0.9, 0.0), Vec3::new(-1.6, 0.5, -1.8)] {
+                let root = Mat4::from_scale_rotation_translation(
+                    Vec3::splat(0.65),
+                    Quat::IDENTITY,
+                    translation,
+                );
+                renderer.spawn_model_instance(model, root)?;
+            }
+        }
+        Ok(renderer)
+    }
+
+    fn register_model(&mut self, model: Arc<Model>) -> Result<ModelId, RendererError> {
+        let id = ModelId(self.next_model_id);
+        self.next_model_id = self
+            .next_model_id
+            .checked_add(1)
+            .ok_or_else(|| RendererError::SceneInstance("Model ID space exhausted".into()))?;
+        self.models.insert(id, model);
+        Ok(id)
+    }
+
+    /// Load a model on this renderer's device. Reuse its ID for subsequent instances.
+    pub fn load_model(&mut self, path: &Path) -> Result<ModelId, RendererError> {
+        let model = crate::gltf_import::load(
+            &self.device,
+            &self.queue,
+            &self.material_layout,
+            &mut self.resource_cache,
+            path,
+        )?;
+        self.register_model(Arc::new(model))
+    }
+
+    pub fn model_nodes(&self, model: ModelId) -> Option<&[ModelNode]> {
+        self.models.get(&model).map(|model| model.nodes())
+    }
+
+    /// Remove the resource registration. Existing instances keep their Arc alive.
+    pub fn unload_model(&mut self, model: ModelId) -> bool {
+        self.models.remove(&model).is_some()
+    }
+
+    pub fn spawn_model_instance(
+        &mut self,
+        model: ModelId,
+        root: Mat4,
+    ) -> Result<ModelInstanceId, RendererError> {
+        let model = self
+            .models
+            .get(&model)
+            .ok_or_else(|| RendererError::SceneInstance("Unknown model ID".into()))?;
+        let next = self
+            .next_instance_id
+            .checked_add(1)
+            .ok_or_else(|| RendererError::SceneInstance("Instance ID space exhausted".into()))?;
+        let instance = ModelInstance::new(
+            &self.device,
+            &self.transform_layout,
+            Arc::clone(model),
+            root,
+        )?;
+        let id = ModelInstanceId(self.next_instance_id);
+        self.instances.insert(id, instance);
+        self.next_instance_id = next;
+        Ok(id)
+    }
+
+    /// Update the affine world matrix without recreating GPU resources.
+    pub fn set_instance_transform(
+        &mut self,
+        id: ModelInstanceId,
+        root: Mat4,
+    ) -> Result<(), RendererError> {
+        self.instances
+            .get_mut(&id)
+            .ok_or_else(|| RendererError::SceneInstance("Unknown instance ID".into()))?
+            .set_root(root)
+    }
+
+    /// Replace the local pose of a node in just this instance.
+    pub fn set_instance_node_transform(
+        &mut self,
+        id: ModelInstanceId,
+        node: usize,
+        local: Mat4,
+    ) -> Result<(), RendererError> {
+        self.instances
+            .get_mut(&id)
+            .ok_or_else(|| RendererError::SceneInstance("Unknown instance ID".into()))?
+            .set_node_local(node, local)
+    }
+
+    pub fn despawn_model_instance(&mut self, id: ModelInstanceId) -> bool {
+        self.instances.remove(&id).is_some()
+    }
+
+    pub fn model_instance_count(&self) -> usize {
+        self.instances.len()
+    }
+
+    /// Number of primitives with valid world bounds, and total primitives.
+    pub fn world_bounds_counts(&self) -> (usize, usize) {
+        self.render_objects()
+            .fold((0, 0), |(valid, total), object| {
+                (
+                    valid + usize::from(object.world_bounds().is_some()),
+                    total + 1,
+                )
+            })
+    }
+
+    fn render_objects(&self) -> impl Iterator<Item = &RenderObject> {
+        self.objects
+            .iter()
+            .chain(self.instances.values().flat_map(ModelInstance::objects))
     }
 
     pub fn surface(&self) -> &Surface<'static> {
@@ -357,9 +500,9 @@ impl Renderer {
         println!("Max buffer size: {} bytes", limits.max_buffer_size,);
 
         println!("Enabled features: {:?}", self.device.features(),);
-        println!("Render objects: {}", self.objects.len());
+        println!("Render objects: {}", self.render_objects().count());
 
-        for (index, object) in self.objects.iter().enumerate() {
+        for (index, object) in self.render_objects().enumerate() {
             let mesh = object.mesh();
             println!(
                 "Object {}: {} vertices, {} indices",
@@ -477,13 +620,6 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Main Command Encoder"),
             });
-        // 1. Update the demo animation.
-        let elapsed_seconds = self.animation_start.elapsed().as_secs_f32();
-
-        if let Some(object) = self.objects.first_mut() {
-            object.transform.rotation = glam::Quat::from_rotation_y(0.5 + elapsed_seconds * 0.7);
-        }
-
         // 2. Compute the shared camera matrix.
         let view_projection = self
             .camera
@@ -496,7 +632,7 @@ impl Renderer {
             self.camera.position().to_array(),
         );
         // 4. Upload each object's transformation.
-        for object in &self.objects {
+        for object in self.render_objects() {
             object.update_uniform(&self.queue, view_projection);
         }
         {
@@ -542,7 +678,7 @@ impl Renderer {
 
             render_pass.set_bind_group(1, self.lighting_binding.bind_group(), &[]);
 
-            for object in &self.objects {
+            for object in self.render_objects() {
                 let mesh = object.mesh();
                 render_pass.set_bind_group(0, object.bind_group(), &[]);
 

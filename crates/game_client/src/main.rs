@@ -1,6 +1,7 @@
 mod actions;
 mod game;
 mod input_context;
+mod render_extraction;
 
 use engine_platform::{Runner, WindowConfig};
 

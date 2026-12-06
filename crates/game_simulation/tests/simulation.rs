@@ -51,7 +51,7 @@ fn stop_player(simulation: &mut GameSimulation, id: PlayerId) {
 
 fn advance(simulation: &mut GameSimulation, ticks: usize) {
     for _ in 0..ticks {
-        simulation.update(DT);
+        simulation.update(DT).unwrap();
     }
 }
 
@@ -99,7 +99,7 @@ fn despawn_player_removes_player_from_snapshot() {
     assert_eq!(simulation.player_count(), 0);
     assert!(simulation.snapshot().unwrap().players.is_empty());
 
-    simulation.update(DT);
+    simulation.update(DT).unwrap();
 
     assert!(simulation.snapshot().unwrap().players.is_empty());
 }
@@ -183,7 +183,7 @@ fn despawned_player_can_respawn_with_fresh_state() {
 
     assert_eq!(id, new_id);
 
-    simulation.update(DT);
+    simulation.update(DT).unwrap();
 
     let player = player_snapshot(&simulation, new_id);
 
@@ -252,7 +252,7 @@ fn movement_uses_delta_time() {
 
     move_player(&mut simulation, id, 1.0, 0.0);
 
-    simulation.update(Duration::from_millis(500));
+    simulation.update(Duration::from_millis(500)).unwrap();
 
     let player = player_snapshot(&simulation, id);
 
@@ -260,7 +260,7 @@ fn movement_uses_delta_time() {
     assert_close(player.position.y, 0.0);
     assert_close(player.position.z, 0.0);
 
-    simulation.update(Duration::from_millis(250));
+    simulation.update(Duration::from_millis(250)).unwrap();
 
     let player = player_snapshot(&simulation, id);
 
@@ -275,7 +275,7 @@ fn diagonal_movement_is_normalized() {
 
     move_player(&mut simulation, id, 1.0, 1.0);
 
-    simulation.update(Duration::from_secs(1));
+    simulation.update(Duration::from_secs(1)).unwrap();
 
     let player = player_snapshot(&simulation, id);
 
@@ -296,7 +296,7 @@ fn analog_input_preserves_partial_speed() {
 
     move_player(&mut simulation, id, 0.5, 0.0);
 
-    simulation.update(Duration::from_secs(1));
+    simulation.update(Duration::from_secs(1)).unwrap();
 
     let player = player_snapshot(&simulation, id);
 
@@ -311,7 +311,7 @@ fn analog_diagonal_input_preserves_magnitude() {
 
     move_player(&mut simulation, id, 0.3, 0.4);
 
-    simulation.update(Duration::from_secs(1));
+    simulation.update(Duration::from_secs(1)).unwrap();
 
     let player = player_snapshot(&simulation, id);
 
@@ -389,7 +389,7 @@ fn new_command_replaces_previous_intent() {
     move_player(&mut simulation, id, 1.0, 0.0);
     move_player(&mut simulation, id, 0.0, -1.0);
 
-    simulation.update(Duration::from_secs(1));
+    simulation.update(Duration::from_secs(1)).unwrap();
 
     let player = player_snapshot(&simulation, id);
 
@@ -450,7 +450,7 @@ fn excessive_direction_is_clamped() {
 
     move_player(&mut simulation, id, 100.0, 0.0);
 
-    simulation.update(Duration::from_secs(1));
+    simulation.update(Duration::from_secs(1)).unwrap();
 
     let player = player_snapshot(&simulation, id);
 
@@ -465,7 +465,7 @@ fn excessive_negative_direction_is_clamped() {
 
     move_player(&mut simulation, id, -100.0, 0.0);
 
-    simulation.update(Duration::from_secs(1));
+    simulation.update(Duration::from_secs(1)).unwrap();
 
     let player = player_snapshot(&simulation, id);
 
@@ -480,7 +480,7 @@ fn excessive_diagonal_direction_is_normalized() {
 
     move_player(&mut simulation, id, 100.0, -100.0);
 
-    simulation.update(Duration::from_secs(1));
+    simulation.update(Duration::from_secs(1)).unwrap();
 
     let player = player_snapshot(&simulation, id);
 
@@ -507,7 +507,7 @@ fn non_finite_movement_values_are_rejected() {
         }
     }
 
-    simulation.update(DT);
+    simulation.update(DT).unwrap();
 
     let player = player_snapshot(&simulation, id);
 
@@ -522,7 +522,7 @@ fn invalid_command_preserves_previous_valid_intent() {
 
     move_player(&mut simulation, id, 1.0, 0.0);
 
-    simulation.update(DT);
+    simulation.update(DT).unwrap();
 
     assert_eq!(
         simulation.apply_command(
@@ -535,7 +535,7 @@ fn invalid_command_preserves_previous_valid_intent() {
         Err(SimulationError::InvalidMovement)
     );
 
-    simulation.update(DT);
+    simulation.update(DT).unwrap();
 
     let player = player_snapshot(&simulation, id);
 
@@ -762,7 +762,7 @@ fn commands_do_not_advance_ticks() {
 
     assert_eq!(simulation.tick().value(), 0);
 
-    simulation.update(DT);
+    simulation.update(DT).unwrap();
 
     assert_eq!(simulation.tick().value(), 1);
 }
@@ -771,9 +771,9 @@ fn commands_do_not_advance_ticks() {
 fn tick_counts_updates_instead_of_elapsed_seconds() {
     let mut simulation = GameSimulation::new();
 
-    simulation.update(Duration::from_millis(10));
-    simulation.update(Duration::from_millis(100));
-    simulation.update(Duration::from_secs(2));
+    simulation.update(Duration::from_millis(10)).unwrap();
+    simulation.update(Duration::from_millis(100)).unwrap();
+    simulation.update(Duration::from_secs(2)).unwrap();
 
     assert_eq!(simulation.tick().value(), 3);
 }
@@ -806,7 +806,7 @@ fn movement_is_consistent_across_tick_rates() {
         move_player(&mut simulation, id, 1.0, 0.0);
 
         for _ in 0..frequency {
-            simulation.update(config.fixed_delta_time());
+            simulation.update(config.fixed_delta_time()).unwrap();
         }
 
         let player = player_snapshot(&simulation, id);

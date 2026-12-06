@@ -5,7 +5,7 @@ use glam::{Quat, Vec3};
 use crate::error::{RendererError, TextureError};
 use crate::gltf_import;
 use crate::material::{Material, MaterialBinding};
-use crate::model::ModelInstance;
+use crate::model::Model;
 use crate::render_object::RenderObject;
 use crate::resource_cache::ResourceCache;
 use crate::sampler::SamplerConfig;
@@ -33,7 +33,7 @@ pub(crate) fn create_demo_scene(
     cache: &mut ResourceCache,
     texture_path: Option<&str>,
     sampler_config: SamplerConfig,
-) -> Result<Vec<RenderObject>, RendererError> {
+) -> Result<(Vec<RenderObject>, Arc<Model>), RendererError> {
     // Resolve geometry once during scene creation, not during rendering.
     let cube_mesh = cache.legacy_cube_mesh(device).expect("Valid built-in cube");
     let quad_mesh = cache.quad_mesh(device, 1.0, 1.0).expect("Valid demo quad");
@@ -104,7 +104,7 @@ pub(crate) fn create_demo_scene(
         &toon_sampler,
     ));
 
-    let mut objects = vec![
+    let objects = vec![
         // Central cube.
         RenderObject::new(
             device,
@@ -197,16 +197,5 @@ pub(crate) fn create_demo_scene(
         cache,
         &path,
     )?);
-    for translation in [Vec3::new(0.0, 0.9, 0.0), Vec3::new(-1.6, 0.5, -1.8)] {
-        let instance = ModelInstance::new(
-            Arc::clone(&model),
-            Transform {
-                translation,
-                scale: Vec3::splat(0.65),
-                ..Transform::default()
-            },
-        );
-        objects.extend(instance.render_objects(device, transform_layout)?);
-    }
-    Ok(objects)
+    Ok((objects, model))
 }

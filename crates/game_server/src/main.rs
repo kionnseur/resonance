@@ -91,7 +91,7 @@ fn main() -> Result<(), SimulationError> {
             simulation.apply_command(player_3, PlayerCommand::Move { x: 0.0, z: -1.0 })?;
         }
 
-        simulation.update(dt);
+        simulation.update(dt)?;
 
         if simulation.tick().value().is_multiple_of(ticks_per_second) {
             print_snapshot(&simulation.snapshot()?);
