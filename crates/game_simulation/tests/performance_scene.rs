@@ -1,7 +1,7 @@
 use std::{collections::HashMap, time::Duration};
 
 use engine_core::spatial::Position;
-use game_simulation::{DEMO_MODEL, GameSimulation, PlayerId};
+use game_simulation::{GameSimulation, PERFORMANCE_MODEL, PlayerId};
 
 #[test]
 fn performance_scene_moves_only_45_roots_and_unloads_independently() {
@@ -12,7 +12,7 @@ fn performance_scene_moves_only_45_roots_and_unloads_independently() {
     let before: HashMap<_, _> = sim
         .render_items()
         .into_iter()
-        .filter(|item| item.asset == DEMO_MODEL)
+        .filter(|item| item.asset == PERFORMANCE_MODEL)
         .map(|item| (item.entity, item.transform))
         .collect();
     assert_eq!(before.len(), 900);

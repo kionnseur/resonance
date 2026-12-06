@@ -24,3 +24,7 @@ pub const PLAYER_MODEL: engine_core::representation::ModelAssetId =
 /// Logical asset used by the dynamic demonstration scene.
 pub const DEMO_MODEL: engine_core::representation::ModelAssetId =
     engine_core::representation::ModelAssetId(2);
+
+/// Logical asset used exclusively by the optional performance scene.
+pub const PERFORMANCE_MODEL: engine_core::representation::ModelAssetId =
+    engine_core::representation::ModelAssetId(3);

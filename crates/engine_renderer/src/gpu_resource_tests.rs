@@ -5,7 +5,7 @@ use crate::resource_cache::ResourceCache;
 use crate::sampler::SamplerConfig;
 use crate::texture::GpuTexture;
 
-async fn create_test_device() -> (wgpu::Device, wgpu::Queue) {
+pub(crate) async fn create_test_device() -> (wgpu::Device, wgpu::Queue) {
     let instance = wgpu::Instance::default();
 
     let adapter = instance
@@ -555,6 +555,18 @@ async fn render_selected_pixels(
     selected: &[&crate::render_object::RenderObject],
     camera: Option<&crate::uniform::CameraBinding>,
 ) -> Vec<u8> {
+    let resolved: Vec<_> = selected.iter().map(|object| object.selected(0)).collect();
+    render_resolved_pixels(device, queue, pipeline, lighting_binding, &resolved, camera).await
+}
+
+pub(crate) async fn render_resolved_pixels(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipeline: &wgpu::RenderPipeline,
+    lighting_binding: &crate::lighting::LightingBinding,
+    selected: &[crate::render_object::SelectedRenderObject<'_>],
+    camera: Option<&crate::uniform::CameraBinding>,
+) -> Vec<u8> {
     use crate::depth::DepthBuffer;
     const WIDTH: u32 = 64;
     const HEIGHT: u32 = 64;
@@ -572,7 +584,7 @@ async fn render_selected_pixels(
         camera.update(queue, glam::Mat4::IDENTITY);
     } else {
         for object in selected {
-            object.update_uniform(queue, glam::Mat4::IDENTITY);
+            object.object.update_uniform(queue, glam::Mat4::IDENTITY);
         }
     }
     let extent = wgpu::Extent3d {
@@ -665,7 +677,7 @@ async fn render_selected_pixels(
                 pass.set_vertex_buffer(1, buffer.slice(..));
                 for batch in batches.batches() {
                     let object = selected[batch.representative];
-                    pass.set_bind_group(2, object.material_bind_group(), &[]);
+                    pass.set_bind_group(2, object.object.material_bind_group(), &[]);
                     object
                         .mesh()
                         .draw_instanced(&mut pass, batch.instances.clone());
@@ -673,8 +685,8 @@ async fn render_selected_pixels(
             }
         } else {
             for object in selected {
-                pass.set_bind_group(0, object.bind_group(), &[]);
-                pass.set_bind_group(2, object.material_bind_group(), &[]);
+                pass.set_bind_group(0, object.object.bind_group(), &[]);
+                pass.set_bind_group(2, object.object.material_bind_group(), &[]);
                 object.mesh().draw(&mut pass);
             }
         }
@@ -842,11 +854,33 @@ fn culling_modes_preserve_offscreen_pixels_and_dynamic_bounds() {
             let mut off = VisibilityStats::default();
             let mut flat = VisibilityStats::default();
             let mut hier = VisibilityStats::default();
-            let all = select_render_objects(&objects, &instances, false, None, &mut off);
-            let individual =
-                select_render_objects(&objects, &instances, false, Some(&frustum), &mut flat);
-            let hierarchical =
-                select_render_objects(&objects, &instances, true, Some(&frustum), &mut hier);
+            let all = select_render_objects(
+                objects.iter(),
+                instances
+                    .values()
+                    .map(|instance| (instance.world_aabb(), instance.objects().iter())),
+                false,
+                None,
+                &mut off,
+            );
+            let individual = select_render_objects(
+                objects.iter(),
+                instances
+                    .values()
+                    .map(|instance| (instance.world_aabb(), instance.objects().iter())),
+                false,
+                Some(&frustum),
+                &mut flat,
+            );
+            let hierarchical = select_render_objects(
+                objects.iter(),
+                instances
+                    .values()
+                    .map(|instance| (instance.world_aabb(), instance.objects().iter())),
+                true,
+                Some(&frustum),
+                &mut hier,
+            );
             assert_eq!(off.candidates, 7);
             assert_eq!(flat.primitive_tests, 7);
             assert_eq!(hier.aggregate_tests, 1);
@@ -985,7 +1019,7 @@ fn instanced_batches_preserve_resources_and_offscreen_pixels() {
             RenderObject::with_affine_matrix(
                 &device,
                 &transform_layout,
-                Arc::clone(mesh),
+                Arc::new(crate::lod::LodChain::single(Arc::clone(mesh))),
                 Arc::clone(material),
                 (model, checked_normal_matrix(model).unwrap()),
             )
@@ -994,7 +1028,8 @@ fn instanced_batches_preserve_resources_and_offscreen_pixels() {
         let selected: Vec<_> = objects.iter().collect();
         let counts = (Arc::strong_count(&mesh), Arc::strong_count(&a));
         let mut builder = RenderBatchBuilder::default();
-        assert!(builder.rebuild(&selected));
+        let resolved: Vec<_> = selected.iter().map(|object| object.selected(0)).collect();
+        assert!(builder.rebuild(&resolved));
         let ranges: Vec<_> = builder
             .batches()
             .iter()
@@ -1048,7 +1083,7 @@ fn instanced_batches_preserve_resources_and_offscreen_pixels() {
         for (left, right) in expected.iter().zip(&actual) {
             assert!(left.abs_diff(*right) <= 1, "Offscreen pixel mismatch");
         }
-        assert!(builder.rebuild(&[&objects[1], &objects[0]]));
+        assert!(builder.rebuild(&[objects[1].selected(0), objects[0].selected(0)]));
         assert_eq!(builder.batches().len(), 2);
         assert_eq!(builder.batches()[0].representative, 0);
         assert_eq!(builder.instances().len(), 2);

@@ -1,3 +1,4 @@
+use crate::bounds::Aabb;
 use crate::camera::Camera;
 use crate::demo_scene::create_demo_scene;
 use crate::depth::DepthBuffer;
@@ -18,11 +19,11 @@ use crate::uniform::{CameraBinding, CameraUniform, TransformBinding, TransformUn
 use crate::pipeline::{create_instanced_pipeline, create_mesh_pipeline};
 use crate::shader::create_mesh_shader;
 use glam::{Mat4, Quat, Vec3};
-use std::{collections::BTreeMap, path::Path, time::Instant};
+use std::{borrow::Borrow, collections::BTreeMap, path::Path, time::Instant};
 
 use crate::RenderOutcome;
 use crate::surface::{ResizeAction, resize_action};
-use crate::{RenderStats, SubmissionPath, SubmissionStats, VisibilityStats};
+use crate::{LodStats, RenderStats, SubmissionPath, SubmissionStats, VisibilityStats};
 use std::sync::Arc;
 use wgpu::CurrentSurfaceTexture;
 
@@ -57,6 +58,7 @@ pub struct Renderer {
     camera_layout: Option<wgpu::BindGroupLayout>,
     camera_binding: Option<CameraBinding>,
     instancing_enabled: bool,
+    lod_enabled: bool,
 
     camera: Camera,
     depth_buffer: DepthBuffer,
@@ -228,6 +230,7 @@ impl Renderer {
             camera_layout,
             camera_binding,
             instancing_enabled: true,
+            lod_enabled: true,
             transform_layout,
             lighting_layout,
             lighting_binding,
@@ -281,6 +284,17 @@ impl Renderer {
             &mut self.resource_cache,
             path,
         )?;
+        self.register_model(Arc::new(model))
+    }
+
+    /// Register the built-in procedural composite used by the performance demo.
+    pub fn load_performance_model(&mut self) -> Result<ModelId, RendererError> {
+        let model = crate::demo_scene::create_performance_model(
+            &self.device,
+            &self.queue,
+            &self.material_layout,
+            &mut self.resource_cache,
+        );
         self.register_model(Arc::new(model))
     }
 
@@ -374,6 +388,56 @@ impl Renderer {
         (valid, self.instances.len())
     }
 
+    /// Inspect the projected size of one persistent model primitive in pixels.
+    /// Returns None for an unknown instance, invalid primitive index, missing
+    /// bounds, unavailable surface, or unreliable projection. No GPU work or
+    /// LOD state changes are performed; the primitive need not be visible.
+    pub fn preview_primitive_projected_size(
+        &self,
+        id: ModelInstanceId,
+        primitive_index: usize,
+    ) -> Option<f64> {
+        if !self.surface_ready {
+            return None;
+        }
+        let bounds = self
+            .instances
+            .get(&id)?
+            .objects()
+            .get(primitive_index)?
+            .world_bounds()?;
+        crate::screen_size::projected_size(
+            bounds.aabb,
+            self.camera
+                .view_projection_matrix(self.config.width, self.config.height),
+            self.config.width,
+            self.config.height,
+        )
+    }
+
+    /// Explicitly advance the selection history of a persistent primitive.
+    /// Returns None for an unavailable surface or an unknown primitive.
+    /// Unlike preview_primitive_projected_size, this method changes LOD history.
+    /// This explicit diagnostic evaluation is independent of the frame LOD switch.
+    pub fn evaluate_primitive_lod(
+        &mut self,
+        id: ModelInstanceId,
+        primitive_index: usize,
+    ) -> Option<usize> {
+        if !self.surface_ready {
+            return None;
+        }
+        let width = self.config.width;
+        let height = self.config.height;
+        let view_projection = self.camera.view_projection_matrix(width, height);
+        let object = self
+            .instances
+            .get_mut(&id)?
+            .objects_mut()
+            .get_mut(primitive_index)?;
+        Some(object.evaluate_lod(view_projection, width, height))
+    }
+
     fn render_objects(&self) -> impl Iterator<Item = &RenderObject> {
         self.objects
             .iter()
@@ -414,7 +478,19 @@ impl Renderer {
         self.instancing_enabled
     }
 
+    /// Enable LOD selection for subsequent frames. Disabling draws reference
+    /// geometry and preserves selection history until LOD is enabled again.
+    pub fn set_lod_enabled(&mut self, enabled: bool) {
+        self.lod_enabled = enabled;
+    }
+
+    /// Whether automatic LOD selection is requested.
+    pub fn lod_enabled(&self) -> bool {
+        self.lod_enabled
+    }
+
     /// Prepare a CPU-only batch preview using the current camera and culling mode.
+    /// Predict LOD choices without advancing persistent selection history.
     /// Returns (batch count, instance count), or None if draw ranges overflow.
     /// Does not submit GPU work or change the recorded frame statistics.
     pub fn preview_render_batches(&mut self) -> Option<(usize, usize)> {
@@ -427,13 +503,25 @@ impl Renderer {
             None
         };
         let mut stats = VisibilityStats::default();
-        let selected = select_render_objects(
-            &self.objects,
-            &self.instances,
+        let selected: Vec<_> = select_render_objects(
+            self.objects.iter(),
+            self.instances
+                .values()
+                .map(|instance| (instance.world_aabb(), instance.objects().iter())),
             self.hierarchical_culling_enabled,
             frustum.as_ref(),
             &mut stats,
-        );
+        )
+        .into_iter()
+        .map(|object| {
+            let level = if self.lod_enabled {
+                object.preview_lod(view_projection, self.config.width, self.config.height)
+            } else {
+                0
+            };
+            object.selected(level)
+        })
+        .collect();
         if !self.batch_builder.rebuild(&selected) {
             return None;
         }
@@ -446,7 +534,7 @@ impl Renderer {
     /// Prepare and schedule an instance upload without drawing or submitting.
     /// Returns (batch count, instance count, capacity in instances, uploaded bytes).
     /// A later queue submission flushes the scheduled write. Frame statistics
-    /// and the reference rendering path are unchanged.
+    /// and persistent LOD history are unchanged.
     pub fn preview_instance_upload(&mut self) -> Option<(usize, usize, u64, u64)> {
         let (batches, instances) = self.preview_render_batches()?;
         let bytes = self.instance_buffer.upload(
@@ -799,15 +887,33 @@ impl Renderer {
         } else {
             None
         };
-        let visible_objects = select_render_objects(
-            &self.objects,
-            &self.instances,
+        let lod_enabled = self.lod_enabled;
+        let (width, height) = (self.config.width, self.config.height);
+        let visible = select_render_objects(
+            self.objects.iter_mut(),
+            self.instances.values_mut().map(|instance| {
+                let bounds = instance.world_aabb();
+                (bounds, instance.objects_mut().iter_mut())
+            }),
             self.hierarchical_culling_enabled,
             frustum.as_ref(),
             &mut visibility,
         );
-        visibility.selected = visible_objects.len() as u64;
+        visibility.selected = visible.len() as u64;
         visibility.selection_time = selection_start.elapsed();
+
+        // Resolve geometry once, after culling and before either submission path.
+        let lod_start = Instant::now();
+        let mut lod_stats = LodStats::default();
+        let visible_objects = resolve_lod_objects(
+            visible,
+            lod_enabled,
+            view_projection,
+            width,
+            height,
+            &mut lod_stats,
+        );
+        lod_stats.selection_time = lod_start.elapsed();
 
         // 6. Count and time the writes scheduled for this frame only.
         let mut submission = SubmissionStats::default();
@@ -878,7 +984,7 @@ impl Renderer {
             visibility.uniform_uploads += 1;
         } else {
             for &object in &visible_objects {
-                object.update_uniform(&self.queue, view_projection);
+                object.object.update_uniform(&self.queue, view_projection);
                 visibility.uniform_uploads += 1;
                 submission.uploaded_bytes += std::mem::size_of::<TransformUniform>() as u64;
             }
@@ -931,7 +1037,7 @@ impl Renderer {
 
                 for batch in self.batch_builder.batches() {
                     let object = visible_objects[batch.representative];
-                    render_pass.set_bind_group(2, object.material_bind_group(), &[]);
+                    render_pass.set_bind_group(2, object.object.material_bind_group(), &[]);
                     object
                         .mesh()
                         .draw_instanced(&mut render_pass, batch.instances.clone());
@@ -942,8 +1048,8 @@ impl Renderer {
                 render_pass.set_bind_group(1, self.lighting_binding.bind_group(), &[]);
 
                 for &object in &visible_objects {
-                    render_pass.set_bind_group(0, object.bind_group(), &[]);
-                    render_pass.set_bind_group(2, object.material_bind_group(), &[]);
+                    render_pass.set_bind_group(0, object.object.bind_group(), &[]);
+                    render_pass.set_bind_group(2, object.object.material_bind_group(), &[]);
                     object.mesh().draw(&mut render_pass);
                     visibility.draw_calls += 1;
                 }
@@ -967,6 +1073,7 @@ impl Renderer {
         self.queue.present(frame);
         self.stats.record_visibility(visibility);
         self.stats.record_submission(submission);
+        self.stats.record_lod(lod_stats);
 
         // 10. Handle a suboptimal surface.
 
@@ -1003,65 +1110,88 @@ impl Renderer {
 }
 
 /// Select borrowed scene objects without requiring a window or surface.
-pub(crate) fn select_render_objects<'a>(
-    objects: &'a [RenderObject],
-    instances: &'a BTreeMap<ModelInstanceId, ModelInstance>,
+/// The same traversal accepts immutable preview and mutable frame borrows.
+/// Each model group carries its cached aggregate bounds and primitive iterator.
+pub(crate) fn select_render_objects<R, I>(
+    objects: I,
+    instances: impl Iterator<Item = (Option<Aabb>, I)>,
     hierarchical: bool,
     frustum: Option<&Frustum>,
     stats: &mut VisibilityStats,
-) -> Vec<&'a RenderObject> {
-    let all_objects = || {
-        objects
-            .iter()
-            .chain(instances.values().flat_map(ModelInstance::objects))
-    };
-    // Count candidates without walking the leaves of rejected models.
-    stats.candidates = objects.len() as u64
-        + instances
-            .values()
-            .map(|instance| instance.objects().len() as u64)
-            .sum::<u64>();
-    let Some(frustum) = frustum else {
-        return all_objects().collect();
-    };
+) -> Vec<R>
+where
+    R: Borrow<RenderObject>,
+    I: ExactSizeIterator<Item = R>,
+{
+    stats.candidates = objects.len() as u64;
     let mut primitive_tests = 0;
-    let mut visible = |object: &&RenderObject| {
-        object.world_bounds().is_none_or(|bounds| {
-            primitive_tests += 1;
-            frustum.classify_aabb(bounds.aabb.min, bounds.aabb.max) != Visibility::Outside
+    let mut visible = |object: &R| {
+        frustum.is_none_or(|frustum| {
+            let object: &RenderObject = object.borrow();
+            object.world_bounds().is_none_or(|bounds| {
+                primitive_tests += 1;
+                frustum.classify_aabb(bounds.aabb.min, bounds.aabb.max) != Visibility::Outside
+            })
         })
     };
-    let selected = if !hierarchical {
-        all_objects().filter(&mut visible).collect()
-    } else {
-        let mut selected: Vec<_> = objects.iter().filter(&mut visible).collect();
-        for instance in instances.values() {
-            let objects = instance.objects();
-            let classification = if objects.len() > 1 {
-                instance
-                    .world_aabb()
-                    .map_or(Visibility::Intersecting, |bounds| {
-                        stats.aggregate_tests += 1;
-                        frustum.classify_aabb(bounds.min, bounds.max)
-                    })
-            } else {
-                Visibility::Intersecting
-            };
-            match classification {
-                Visibility::Outside => {
-                    stats.aggregate_rejected += objects.len() as u64;
-                }
-                Visibility::Inside => {
-                    stats.aggregate_accepted += objects.len() as u64;
-                    selected.extend(objects);
-                }
-                Visibility::Intersecting => {
-                    selected.extend(objects.iter().filter(&mut visible));
-                }
+    let mut selected: Vec<_> = objects.filter(&mut visible).collect();
+    for (bounds, objects) in instances {
+        let count = objects.len() as u64;
+        stats.candidates += count;
+        let classification = match (hierarchical, frustum, bounds) {
+            (true, Some(frustum), Some(bounds)) if count > 1 => {
+                stats.aggregate_tests += 1;
+                frustum.classify_aabb(bounds.min, bounds.max)
+            }
+            _ => Visibility::Intersecting,
+        };
+        match classification {
+            Visibility::Outside => {
+                stats.aggregate_rejected += count;
+            }
+            Visibility::Inside => {
+                stats.aggregate_accepted += count;
+                selected.extend(objects);
+            }
+            Visibility::Intersecting => {
+                selected.extend(objects.filter(&mut visible));
             }
         }
-        selected
-    };
+    }
     stats.primitive_tests = primitive_tests;
     selected
+}
+
+/// Resolve the retained objects once, independently of the submission path.
+pub(crate) fn resolve_lod_objects<'a>(
+    visible: Vec<&'a mut RenderObject>,
+    lod_enabled: bool,
+    view_projection: Mat4,
+    width: u32,
+    height: u32,
+    lod_stats: &mut LodStats,
+) -> Vec<crate::render_object::SelectedRenderObject<'a>> {
+    visible
+        .into_iter()
+        .map(|object| {
+            let level = if lod_enabled && object.has_lod_alternatives() {
+                lod_stats.evaluated += 1;
+                let previous = object.current_lod();
+                let level = object.evaluate_lod(view_projection, width, height);
+                if previous.is_some_and(|previous| previous != level) {
+                    lod_stats.transitions += 1;
+                }
+                level
+            } else {
+                0
+            };
+            let selected = object.selected(level);
+            lod_stats.record_primitive(
+                level,
+                object.mesh().index_count(),
+                selected.mesh().index_count(),
+            );
+            selected
+        })
+        .collect()
 }

@@ -104,7 +104,69 @@ impl SubmissionTotals {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+/// Geometry selected for a presented frame, or accumulated over an interval.
+/// Level counts include single-level primitives and forced reference geometry.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LodStats {
+    pub frames: u64,
+    pub levels: Vec<u64>,
+    pub evaluated: u64,
+    /// Changes from a previously evaluated level, excluding first selections.
+    /// A jump across several levels counts once. Forced LOD 0 is not a transition.
+    pub transitions: u64,
+    pub reference_indices: u64,
+    pub submitted_indices: u64,
+    /// CPU time for resolving the render list, including geometry accounting.
+    pub selection_time: Duration,
+}
+
+impl LodStats {
+    pub(crate) fn record_primitive(
+        &mut self,
+        level: usize,
+        reference_indices: u32,
+        submitted_indices: u32,
+    ) {
+        if self.levels.len() <= level {
+            self.levels.resize(level + 1, 0);
+        }
+        self.levels[level] += 1;
+        self.reference_indices += u64::from(reference_indices);
+        self.submitted_indices += u64::from(submitted_indices);
+    }
+
+    pub fn reference_triangles(&self) -> u64 {
+        self.reference_indices / 3
+    }
+
+    pub fn submitted_triangles(&self) -> u64 {
+        self.submitted_indices / 3
+    }
+
+    /// Signed reduction relative to LOD 0 for the same selected primitives.
+    /// Negative values expose alternatives that actually increase geometry.
+    pub fn reduction_ratio(&self) -> Option<f64> {
+        (self.reference_indices != 0)
+            .then(|| 1.0 - self.submitted_indices as f64 / self.reference_indices as f64)
+    }
+
+    fn accumulate(&mut self, frame: &Self) {
+        self.frames += frame.frames;
+        if self.levels.len() < frame.levels.len() {
+            self.levels.resize(frame.levels.len(), 0);
+        }
+        for (total, count) in self.levels.iter_mut().zip(&frame.levels) {
+            *total += count;
+        }
+        self.evaluated += frame.evaluated;
+        self.transitions += frame.transitions;
+        self.reference_indices += frame.reference_indices;
+        self.submitted_indices += frame.submitted_indices;
+        self.selection_time += frame.selection_time;
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct RenderStats {
     attempts: u64,
     presented: u64,
@@ -119,9 +181,25 @@ pub struct RenderStats {
     visibility_frames: u64,
     last_submission: Option<SubmissionStats>,
     submission_totals: SubmissionTotals,
+    last_lod: Option<LodStats>,
+    lod_totals: LodStats,
 }
 
 impl RenderStats {
+    pub(crate) fn record_lod(&mut self, mut frame: LodStats) {
+        frame.frames = 1;
+        self.lod_totals.accumulate(&frame);
+        self.last_lod = Some(frame);
+    }
+
+    pub fn last_lod(&self) -> Option<&LodStats> {
+        self.last_lod.as_ref()
+    }
+
+    pub fn lod_totals(&self) -> &LodStats {
+        &self.lod_totals
+    }
+
     pub(crate) fn record_submission(&mut self, frame: SubmissionStats) {
         self.last_submission = Some(frame);
         self.submission_totals.accumulate(frame);

@@ -33,6 +33,18 @@ impl RenderExtraction {
         Ok(())
     }
 
+    /// Register the built-in composite without changing the file-based asset path.
+    pub(crate) fn register_performance_model(
+        &mut self,
+        renderer: &mut Renderer,
+        asset: ModelAssetId,
+    ) -> Result<(), RendererError> {
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.models.entry(asset) {
+            entry.insert(renderer.load_performance_model()?);
+        }
+        Ok(())
+    }
+
     /// Reconcile a complete snapshot from the same world, not a delta.
     /// Successful operations remain recorded if a later operation fails.
     pub(crate) fn sync(

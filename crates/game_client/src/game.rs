@@ -153,6 +153,12 @@ impl ResonanceGame {
                 println!("[Batching demo] Requested instancing: {enabled}");
                 reset_report = true;
             }
+            if input.just_pressed(Key::L) {
+                let enabled = !renderer.lod_enabled();
+                renderer.set_lod_enabled(enabled);
+                println!("[LOD demo] Enabled: {enabled}");
+                reset_report = true;
+            }
             if reset_report {
                 renderer.reset_stats();
                 self.last_render_report = Instant::now();
@@ -388,6 +394,49 @@ impl ResonanceGame {
             );
         }
 
+        if let Some(frame) = stats.last_lod() {
+            let totals = stats.lod_totals();
+            let distribution = frame
+                .levels
+                .iter()
+                .enumerate()
+                .map(|(level, count)| format!("LOD {level}: {count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "[LOD: {}] last: [{}] | {} multi-LOD evaluations | {} history transitions | {} / {} reference triangles | {} / {} reference indices",
+                renderer.lod_enabled(),
+                distribution,
+                frame.evaluated,
+                frame.transitions,
+                frame.submitted_triangles(),
+                frame.reference_triangles(),
+                frame.submitted_indices,
+                frame.reference_indices,
+            );
+            let reduction = totals.reduction_ratio().map_or_else(
+                || "n/a".to_owned(),
+                |ratio| format!("{:.2}%", ratio * 100.0),
+            );
+            let frames = totals.frames as f64;
+            let average_distribution = totals
+                .levels
+                .iter()
+                .enumerate()
+                .map(|(level, count)| format!("LOD {level}: {:.1}", *count as f64 / frames))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "[LOD averages] [{}] | {:.1} triangles/frame | {} geometry reduction | {} history transitions in {} frames | {:.3} ms resolve + accounting/frame (CPU)",
+                average_distribution,
+                totals.submitted_triangles() as f64 / frames,
+                reduction,
+                totals.transitions,
+                totals.frames,
+                totals.selection_time.as_secs_f64() * 1000.0 / frames,
+            );
+        }
+
         let spatial = self.simulation.propagation_stats();
         let (valid, total) = renderer.world_bounds_counts();
         println!(
@@ -512,6 +561,9 @@ impl Application for ResonanceGame {
         extraction
             .register(&mut renderer, game_simulation::DEMO_MODEL, &path)
             .expect("Failed to register demo model");
+        extraction
+            .register_performance_model(&mut renderer, game_simulation::PERFORMANCE_MODEL)
+            .expect("Failed to register performance model");
         self.extraction = extraction;
         self.renderer = Some(renderer);
         self.last_render_report = Instant::now();

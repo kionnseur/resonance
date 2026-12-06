@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
-use glam::{Quat, Vec3};
+use glam::{Mat4, Quat, Vec3};
 
 use crate::error::{RendererError, TextureError};
 use crate::gltf_import;
+use crate::lod::LodChain;
 use crate::material::{Material, MaterialBinding};
-use crate::model::Model;
+use crate::model::{Model, ModelNode, ModelPrimitive};
 use crate::render_object::RenderObject;
 use crate::resource_cache::ResourceCache;
 use crate::sampler::SamplerConfig;
@@ -198,4 +199,129 @@ pub(crate) fn create_demo_scene(
         &path,
     )?);
     Ok((objects, model))
+}
+
+/// Build a composite asset with shared, explicitly prepared geometry levels.
+/// Geometry and material bindings are created once, before spawning instances.
+pub(crate) fn create_performance_model(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    material_layout: &wgpu::BindGroupLayout,
+    cache: &mut ResourceCache,
+) -> Model {
+    let sphere = Arc::new(
+        LodChain::new(
+            cache
+                .sphere_mesh(device, 0.5, 32, 16)
+                .expect("Valid detailed sphere"),
+            vec![
+                (
+                    cache
+                        .sphere_mesh(device, 0.5, 16, 8)
+                        .expect("Valid medium sphere"),
+                    120.0,
+                ),
+                (
+                    cache
+                        .sphere_mesh(device, 0.5, 8, 4)
+                        .expect("Valid coarse sphere"),
+                    40.0,
+                ),
+            ],
+        )
+        .expect("Valid sphere LOD thresholds"),
+    );
+    let cylinder = Arc::new(
+        LodChain::new(
+            cache
+                .cylinder_mesh(device, 0.25, 0.8, 32)
+                .expect("Valid detailed cylinder"),
+            vec![
+                (
+                    cache
+                        .cylinder_mesh(device, 0.25, 0.8, 16)
+                        .expect("Valid medium cylinder"),
+                    100.0,
+                ),
+                (
+                    cache
+                        .cylinder_mesh(device, 0.25, 0.8, 8)
+                        .expect("Valid coarse cylinder"),
+                    35.0,
+                ),
+            ],
+        )
+        .expect("Valid cylinder LOD thresholds"),
+    );
+    let base = Arc::new(LodChain::single(
+        cache
+            .cuboid_mesh(device, 0.8, 0.2, 0.8)
+            .expect("Valid beacon base"),
+    ));
+
+    let texture = cache.white_texture(device, queue);
+    let sampler = cache.get_sampler(device, SamplerConfig::default());
+    let toon = Arc::new(MaterialBinding::new(
+        device,
+        material_layout,
+        Material {
+            base_color: [0.25, 0.65, 0.95],
+            ..Material::TOON
+        },
+        &texture,
+        &sampler,
+    ));
+    let matte = Arc::new(MaterialBinding::new(
+        device,
+        material_layout,
+        Material {
+            base_color: [0.38, 0.42, 0.48],
+            ..Material::MATTE
+        },
+        &texture,
+        &sampler,
+    ));
+
+    // Keep the pivot at the bottom of the base. Child nodes are stored
+    // parent-before-child, just like imported model nodes.
+    let nodes = vec![
+        ModelNode {
+            source_index: 0,
+            parent: None,
+            local: Mat4::IDENTITY,
+        },
+        ModelNode {
+            source_index: 1,
+            parent: Some(0),
+            local: Mat4::from_translation(Vec3::new(0.0, 0.1, 0.0)),
+        },
+        ModelNode {
+            source_index: 2,
+            parent: Some(0),
+            local: Mat4::from_translation(Vec3::new(0.0, 0.6, 0.0)),
+        },
+        ModelNode {
+            source_index: 3,
+            parent: Some(2),
+            local: Mat4::from_translation(Vec3::new(0.0, 0.85, 0.0)),
+        },
+    ];
+    let primitives = vec![
+        ModelPrimitive {
+            lod: base,
+            material: Arc::clone(&matte),
+            node: 1,
+        },
+        ModelPrimitive {
+            lod: cylinder,
+            material: matte,
+            node: 2,
+        },
+        ModelPrimitive {
+            lod: sphere,
+            material: toon,
+            node: 3,
+        },
+    ];
+    Model::new(nodes, primitives)
 }

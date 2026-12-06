@@ -12,6 +12,7 @@ mod image_data;
 mod instance_buffer;
 mod instance_data;
 mod lighting;
+mod lod;
 mod material;
 mod mesh;
 mod mesh_data;
@@ -25,6 +26,7 @@ mod render_object;
 mod renderer;
 mod resource_cache;
 mod sampler;
+mod screen_size;
 mod shader;
 mod stats;
 mod surface;
@@ -37,7 +39,9 @@ pub use frustum::{Frustum, Plane, Visibility};
 pub use model::{ModelId, ModelInstanceId, ModelNode};
 pub use outcome::RenderOutcome;
 pub use renderer::Renderer;
-pub use stats::{RenderStats, SubmissionPath, SubmissionStats, SubmissionTotals, VisibilityStats};
+pub use stats::{
+    LodStats, RenderStats, SubmissionPath, SubmissionStats, SubmissionTotals, VisibilityStats,
+};
 
 #[cfg(test)]
 mod chapter6_tests;
@@ -47,3 +51,6 @@ mod chapter8_tests;
 
 #[cfg(test)]
 mod chapter9_tests;
+
+#[cfg(test)]
+mod chapter10_tests;

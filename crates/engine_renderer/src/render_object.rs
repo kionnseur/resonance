@@ -3,6 +3,7 @@ use std::sync::Arc;
 use glam::{Mat3, Mat4};
 
 use crate::bounds::MeshBounds;
+use crate::lod::{LodChain, LodState};
 use crate::material::MaterialBinding;
 use crate::mesh::Mesh;
 use crate::transform::Transform;
@@ -13,7 +14,8 @@ pub(crate) struct RenderObject {
 
     transform_binding: TransformBinding,
     material: Arc<MaterialBinding>,
-    mesh: Arc<Mesh>,
+    lod: Arc<LodChain>,
+    lod_state: LodState,
     affine: Option<(Mat4, Mat3)>,
     world_bounds: Option<MeshBounds>,
 }
@@ -26,12 +28,14 @@ impl RenderObject {
         mesh: Arc<Mesh>,
         material: Arc<MaterialBinding>,
     ) -> Self {
-        let world_bounds = mesh.bounds().transformed(transform.matrix());
+        let lod = Arc::new(LodChain::single(mesh));
+        let world_bounds = lod.bounds().transformed(transform.matrix());
         Self {
             transform,
             transform_binding: TransformBinding::new(device, layout),
             material,
-            mesh,
+            lod,
+            lod_state: LodState::default(),
             affine: None,
             world_bounds,
         }
@@ -39,16 +43,17 @@ impl RenderObject {
     pub(crate) fn with_affine_matrix(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        mesh: Arc<Mesh>,
+        lod: Arc<LodChain>,
         material: Arc<MaterialBinding>,
         affine: (Mat4, Mat3),
     ) -> Self {
-        let world_bounds = mesh.bounds().transformed(affine.0);
+        let world_bounds = lod.bounds().transformed(affine.0);
         Self {
             transform: Transform::default(),
             transform_binding: TransformBinding::new(device, layout),
             material,
-            mesh,
+            lod,
+            lod_state: LodState::default(),
             affine: Some(affine),
             world_bounds,
         }
@@ -59,7 +64,7 @@ impl RenderObject {
     pub(crate) fn set_affine_matrix(&mut self, affine: (Mat4, Mat3)) -> bool {
         let changed = self.model_matrix() != affine.0;
         if changed {
-            self.world_bounds = self.mesh.bounds().transformed(affine.0);
+            self.world_bounds = self.lod.bounds().transformed(affine.0);
         }
         self.affine = Some(affine);
         changed
@@ -70,16 +75,47 @@ impl RenderObject {
             .map_or_else(|| self.transform.matrix(), |(model, _)| model)
     }
 
-    pub(crate) fn mesh(&self) -> &Mesh {
-        self.mesh.as_ref()
+    /// Advance this object's LOD history without modifying its geometry or bounds.
+    pub(crate) fn evaluate_lod(&mut self, view_projection: Mat4, width: u32, height: u32) -> usize {
+        let size = self.lod_size(view_projection, width, height);
+        self.lod.select(&mut self.lod_state, size)
     }
 
-    /// Temporary identities of the shared mesh and material allocations.
-    pub(crate) fn resource_identity(&self) -> (usize, usize) {
-        (
-            Arc::as_ptr(&self.mesh) as usize,
-            Arc::as_ptr(&self.material) as usize,
-        )
+    pub(crate) fn has_lod_alternatives(&self) -> bool {
+        self.lod.has_alternatives()
+    }
+
+    pub(crate) fn current_lod(&self) -> Option<usize> {
+        self.lod_state.current()
+    }
+
+    /// Predict the next selection without changing persistent history.
+    pub(crate) fn preview_lod(&self, view_projection: Mat4, width: u32, height: u32) -> usize {
+        let mut state = self.lod_state;
+        self.lod
+            .select(&mut state, self.lod_size(view_projection, width, height))
+    }
+
+    fn lod_size(&self, view_projection: Mat4, width: u32, height: u32) -> Option<f64> {
+        if self.lod.has_alternatives() {
+            self.world_bounds.and_then(|bounds| {
+                crate::screen_size::projected_size(bounds.aabb, view_projection, width, height)
+            })
+        } else {
+            Some(0.0)
+        }
+    }
+
+    /// Reference geometry for diagnostics and existing single-level users.
+    pub(crate) fn mesh(&self) -> &Mesh {
+        self.lod.mesh(0).as_ref()
+    }
+
+    pub(crate) fn selected(&self, level: usize) -> SelectedRenderObject<'_> {
+        SelectedRenderObject {
+            object: self,
+            level,
+        }
     }
 
     pub(crate) fn world_bounds(&self) -> Option<MeshBounds> {
@@ -108,5 +144,26 @@ impl RenderObject {
 
     pub(crate) fn material_bind_group(&self) -> &wgpu::BindGroup {
         self.material.bind_group()
+    }
+}
+
+/// Immutable, frame-local geometry selection. No resource ownership is added.
+#[derive(Clone, Copy)]
+pub(crate) struct SelectedRenderObject<'a> {
+    pub(crate) object: &'a RenderObject,
+    level: usize,
+}
+
+impl SelectedRenderObject<'_> {
+    pub(crate) fn mesh(&self) -> &Mesh {
+        self.object.lod.mesh(self.level).as_ref()
+    }
+
+    /// Resource identities are valid only while these borrows are alive.
+    pub(crate) fn resource_identity(&self) -> (usize, usize) {
+        (
+            std::ptr::from_ref(self.mesh()) as usize,
+            Arc::as_ptr(&self.object.material) as usize,
+        )
     }
 }

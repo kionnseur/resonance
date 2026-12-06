@@ -40,6 +40,23 @@ pub(crate) struct MeshBounds {
 }
 
 impl MeshBounds {
+    /// Construct a conservative sphere enclosing the entire input box.
+    pub(crate) fn from_aabb(aabb: Aabb) -> Self {
+        let radius = aabb
+            .half_extents()
+            .into_iter()
+            .map(|value| value * value)
+            .sum::<f64>()
+            .sqrt();
+        Self {
+            aabb,
+            sphere: BoundingSphere {
+                center: aabb.center(),
+                radius,
+            },
+        }
+    }
+
     /// Call only after validating that vertices are nonempty and finite.
     pub(crate) fn from_vertices(vertices: &[Vertex]) -> Self {
         let first = vertices[0].position.map(f64::from);

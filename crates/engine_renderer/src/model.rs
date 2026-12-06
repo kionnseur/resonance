@@ -3,7 +3,7 @@ use std::sync::Arc;
 use glam::{Mat3, Mat4};
 
 use crate::{
-    bounds::Aabb, error::RendererError, material::MaterialBinding, mesh::Mesh,
+    bounds::Aabb, error::RendererError, lod::LodChain, material::MaterialBinding,
     render_object::RenderObject,
 };
 
@@ -27,7 +27,7 @@ pub struct ModelNode {
 }
 
 pub(crate) struct ModelPrimitive {
-    pub(crate) mesh: Arc<Mesh>,
+    pub(crate) lod: Arc<LodChain>,
     pub(crate) material: Arc<MaterialBinding>,
     pub(crate) node: usize,
 }
@@ -72,7 +72,7 @@ impl ModelInstance {
                 RenderObject::with_affine_matrix(
                     device,
                     layout,
-                    Arc::clone(&primitive.mesh),
+                    Arc::clone(&primitive.lod),
                     Arc::clone(&primitive.material),
                     affine,
                 )
@@ -116,6 +116,10 @@ impl ModelInstance {
 
     pub(crate) fn objects(&self) -> &[RenderObject] {
         &self.objects
+    }
+
+    pub(crate) fn objects_mut(&mut self) -> &mut [RenderObject] {
+        &mut self.objects
     }
 
     pub(crate) fn set_root(&mut self, root: Mat4) -> Result<(), RendererError> {

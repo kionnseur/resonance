@@ -11,7 +11,7 @@ use engine_core::{
 };
 use glam::{Quat, Vec3};
 
-use crate::{DEMO_MODEL, SimulationError};
+use crate::{DEMO_MODEL, PERFORMANCE_MODEL, SimulationError};
 
 #[derive(Clone, Copy)]
 struct Orbit {
@@ -189,7 +189,7 @@ struct PerformanceMotion {
     phase: f32,
 }
 
-/// Populate a separate scene using the already registered composite asset.
+/// Populate a separate scene using the dedicated performance asset.
 pub(crate) fn load_performance(
     world: &mut World,
     scenes: &mut SceneRegistry,
@@ -210,7 +210,7 @@ pub(crate) fn load_performance(
         let entity = world.spawn((
             local,
             GlobalTransform::from_root(local),
-            ModelAppearance(DEMO_MODEL),
+            ModelAppearance(PERFORMANCE_MODEL),
         ));
         if index % 20 == 0 {
             world

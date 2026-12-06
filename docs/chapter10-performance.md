@@ -1,0 +1,13 @@
+# Chapter 10.H — Geometry LOD measurements
+
+Run `cargo run --release -p game_client`. In exploration mode, C toggles the 900-beacon scene, V cycles culling, B toggles requested instancing, L toggles automatic LOD, and Tab resets the camera. Enter toggles the separate demo scene. C, V, B and L reset the five-second reporting interval, not LOD history or GPU buffer capacity.
+
+Compare LOD off/on with camera, resolution, culling and instancing fixed. Repeat with all three culling modes and both instancing modes (12 combinations). Discard a warm-up interval and collect several intervals in alternating order. Moving entities make this a live comparison, not deterministic replay. Inspect the nearby and distant geometry visually as well.
+
+LOD reports count all selected primitives, including single-level objects and forced LOD 0. Evaluated counts only automatic multi-level decisions, including invalid-projection fallbacks. A history transition counts a change from a previously evaluated level, once even if multiple thresholds were crossed. First evaluations, culled objects and forced reference draws do not count as transitions. Re-enabling LOD preserves the existing history. Explicit diagnostic evaluations and previews are excluded from frame statistics (explicit evaluation can still change history).
+
+Reference indices sum the LOD 0 index counts for exactly the selected primitives. Submitted indices sum the resolved mesh index counts per primitive, including each instance in instanced draws. All meshes use indexed triangle lists, so triangle counts are indices / 3. Counts describe submitted geometry, not surviving rasterized triangles, unique GPU vertices or visible pixels. The signed reduction is 1 - submitted / reference; no denominator yields n/a. Interval reduction is weighted by reference indices, not an average of frame percentages.
+
+LOD resolution time includes the second render-list allocation, selection and geometry accounting, even when automatic LOD is disabled. Other CPU measurements and effective submission paths retain the semantics in chapter9-performance.md. These reports do not measure GPU execution time. Statistics are recorded only for presented frames, and previews do not update them.
+
+The beacon alone has 1100 reference triangles, or 92 with both curved primitives at their coarsest level. The 900 beacons therefore contribute 990000 reference triangles if all are retained, or 82800 in the hypothetical all-coarse case. Other scene objects contribute additional geometry. These are topology calculations, not measured benchmarks. Runtime selection uses projected size, not geometric screen-space error.

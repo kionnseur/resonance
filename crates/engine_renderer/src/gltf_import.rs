@@ -10,8 +10,8 @@ use glam::Mat4;
 use crate::{
     error::RendererError,
     geometry::Vertex,
+    lod::LodChain,
     material::{Material, MaterialBinding},
-    mesh::Mesh,
     mesh_data::MeshData,
     resource_cache::ResourceCache,
     sampler::SamplerConfig,
@@ -19,7 +19,7 @@ use crate::{
 use gltf::texture::{MagFilter, MinFilter, WrappingMode};
 use wgpu::{AddressMode, FilterMode, MipmapFilterMode};
 
-type ImportedPrimitive = (Arc<Mesh>, Arc<MaterialBinding>);
+type ImportedPrimitive = (Arc<LodChain>, Arc<MaterialBinding>);
 
 fn invalid(message: impl std::fmt::Display) -> RendererError {
     RendererError::ModelImport(message.to_string())
@@ -278,14 +278,14 @@ pub(crate) fn load(
                     let gpu = cache
                         .imported_mesh(device, &path, mesh.index(), primitive.index(), &data)
                         .map_err(invalid)?;
-                    resources.push((gpu, binding));
+                    resources.push((Arc::new(LodChain::single(gpu)), binding));
                 }
                 entry.insert(resources)
             }
         };
-        for (mesh, material) in resources.iter() {
+        for (lod, material) in resources.iter() {
             result.push(ModelPrimitive {
-                mesh: Arc::clone(mesh),
+                lod: Arc::clone(lod),
                 material: Arc::clone(material),
                 node: node_index,
             });
