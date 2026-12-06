@@ -10,6 +10,8 @@ bytemuck = { version = "1", features = ["derive"] }
 glam = "0.34.3"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 
+gltf = "1.4.1"
+
 [dev-dependencies]
 pollster.workspace = true
 naga = { version = "31.0.1", features = ["wgsl-in"] }

@@ -2,8 +2,10 @@ use std::sync::Arc;
 
 use glam::{Quat, Vec3};
 
-use crate::error::TextureError;
+use crate::error::{RendererError, TextureError};
+use crate::gltf_import;
 use crate::material::{Material, MaterialBinding};
+use crate::model::ModelInstance;
 use crate::render_object::RenderObject;
 use crate::resource_cache::ResourceCache;
 use crate::sampler::SamplerConfig;
@@ -31,7 +33,25 @@ pub(crate) fn create_demo_scene(
     cache: &mut ResourceCache,
     texture_path: Option<&str>,
     sampler_config: SamplerConfig,
-) -> Result<Vec<RenderObject>, TextureError> {
+) -> Result<Vec<RenderObject>, RendererError> {
+    // Resolve geometry once during scene creation, not during rendering.
+    let cube_mesh = cache.legacy_cube_mesh(device).expect("Valid built-in cube");
+    let quad_mesh = cache.quad_mesh(device, 1.0, 1.0).expect("Valid demo quad");
+    let sphere_mesh = cache
+        .sphere_mesh(device, 0.5, 32, 16)
+        .expect("Valid demo sphere");
+    let cylinder_mesh = cache
+        .cylinder_mesh(device, 0.4, 1.0, 32)
+        .expect("Valid demo cylinder");
+    let platform_mesh = cache
+        .cuboid_mesh(device, 5.0, 0.2, 5.0)
+        .expect("Valid demo platform");
+    let plane_mesh = cache
+        .plane_mesh(device, 8.0, 8.0, 8, 8)
+        .expect("Valid demo plane");
+    // An independent request reuses the already live cube.
+    let second_cube_mesh = cache.legacy_cube_mesh(device).expect("Valid built-in cube");
+
     // Matte material.
     let matte_texture = cache.white_texture(device, queue);
 
@@ -84,7 +104,7 @@ pub(crate) fn create_demo_scene(
         &toon_sampler,
     ));
 
-    Ok(vec![
+    let mut objects = vec![
         // Central cube.
         RenderObject::new(
             device,
@@ -94,9 +114,10 @@ pub(crate) fn create_demo_scene(
                 rotation: Quat::from_rotation_y(0.5),
                 ..Transform::default()
             },
+            cube_mesh,
             toon,
         ),
-        // Left cube.
+        // Left quad.
         RenderObject::new(
             device,
             transform_layout,
@@ -105,9 +126,10 @@ pub(crate) fn create_demo_scene(
                 scale: Vec3::splat(0.7),
                 ..Transform::default()
             },
+            quad_mesh,
             unlit,
         ),
-        // Right cube.
+        // Right sphere.
         RenderObject::new(
             device,
             transform_layout,
@@ -116,9 +138,10 @@ pub(crate) fn create_demo_scene(
                 rotation: Quat::from_rotation_y(-0.4),
                 scale: Vec3::splat(1.2),
             },
+            sphere_mesh,
             metallic,
         ),
-        // Rear cube.
+        // Rear cylinder.
         RenderObject::new(
             device,
             transform_layout,
@@ -127,6 +150,7 @@ pub(crate) fn create_demo_scene(
                 rotation: Quat::from_rotation_y(0.8),
                 ..Transform::default()
             },
+            cylinder_mesh,
             Arc::clone(&matte),
         ),
         // Ground platform.
@@ -135,10 +159,54 @@ pub(crate) fn create_demo_scene(
             transform_layout,
             Transform {
                 translation: Vec3::new(0.0, -0.6, -0.8),
-                scale: Vec3::new(5.0, 0.2, 5.0),
                 ..Transform::default()
             },
+            platform_mesh,
+            Arc::clone(&matte),
+        ),
+        // A second instance of the original cube shares its GPU buffers.
+        RenderObject::new(
+            device,
+            transform_layout,
+            Transform {
+                translation: Vec3::new(-1.6, -0.25, -1.8),
+                scale: Vec3::splat(0.5),
+                ..Transform::default()
+            },
+            second_cube_mesh,
+            Arc::clone(&matte),
+        ),
+        // Subdivided plane, separated from the platform to avoid z-fighting.
+        RenderObject::new(
+            device,
+            transform_layout,
+            Transform {
+                translation: Vec3::new(0.0, -0.75, -0.8),
+                ..Transform::default()
+            },
+            plane_mesh,
             matte,
         ),
-    ])
+    ];
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/models/demo_composite.glb");
+    let model = Arc::new(gltf_import::load(
+        device,
+        queue,
+        material_layout,
+        cache,
+        &path,
+    )?);
+    for translation in [Vec3::new(0.0, 0.9, 0.0), Vec3::new(-1.6, 0.5, -1.8)] {
+        let instance = ModelInstance::new(
+            Arc::clone(&model),
+            Transform {
+                translation,
+                scale: Vec3::splat(0.65),
+                ..Transform::default()
+            },
+        );
+        objects.extend(instance.render_objects(device, transform_layout)?);
+    }
+    Ok(objects)
 }

@@ -408,3 +408,79 @@ fn material_keeps_cached_resources_alive() {
         assert!(error.is_none(), "Material validation failed: {error:?}");
     });
 }
+
+#[test]
+#[ignore = "Requires a compatible GPU adapter"]
+fn mesh_cache_shares_and_recreates_resources() {
+    pollster::block_on(async {
+        let (device, _) = create_test_device().await;
+        let mut cache = ResourceCache::new();
+        let a = cache.sphere_mesh(&device, 1.0, 8, 4).unwrap();
+        let b = cache.sphere_mesh(&device, 1.0, 8, 4).unwrap();
+        let c = cache.sphere_mesh(&device, 2.0, 8, 4).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert_eq!(cache.live_mesh_count(), 2);
+        assert_eq!(cache.stats().mesh_hits, 1);
+        assert_eq!(cache.stats().mesh_misses, 2);
+        let weak = Arc::downgrade(&a);
+        drop(a);
+        drop(b);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(cache.collect_unused(), 1);
+        let d = cache.sphere_mesh(&device, 1.0, 8, 4).unwrap();
+        assert_eq!(cache.stats().mesh_misses, 3);
+        drop(c);
+        drop(d);
+        assert_eq!(cache.collect_unused(), 2);
+        assert!(cache.sphere_mesh(&device, 0.0, 8, 4).is_err());
+        assert_eq!(cache.live_mesh_count(), 0);
+        assert_eq!(cache.collect_unused(), 0);
+    });
+}
+
+#[test]
+#[ignore = "Requires a compatible GPU adapter"]
+fn imported_model_instances_share_meshes_and_keep_world_bounds() {
+    use crate::{
+        gltf_import, model::ModelInstance, transform::Transform, uniform::TransformBinding,
+    };
+    use glam::Vec3;
+    pollster::block_on(async {
+        let (device, queue) = create_test_device().await;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut cache = ResourceCache::new();
+        let material_layout = MaterialBinding::create_layout(&device);
+        let transform_layout = TransformBinding::create_layout(&device);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/models/demo_composite.glb");
+        let model = Arc::new(
+            gltf_import::load(&device, &queue, &material_layout, &mut cache, &path).unwrap(),
+        );
+        let a = ModelInstance::new(Arc::clone(&model), Transform::default());
+        let b = ModelInstance::new(
+            model,
+            Transform {
+                translation: Vec3::new(10.0, 0.0, 0.0),
+                ..Transform::default()
+            },
+        );
+        let first = a.render_objects(&device, &transform_layout).unwrap();
+        let second = b.render_objects(&device, &transform_layout).unwrap();
+        assert_eq!(first.len(), 3);
+        assert_eq!(second.len(), 3);
+        assert_eq!(cache.live_mesh_count(), 2);
+        assert!(std::ptr::eq(first[0].mesh(), first[2].mesh()));
+        for (x, y) in first.iter().zip(&second) {
+            assert!(std::ptr::eq(x.mesh(), y.mesh()));
+            let local = x.world_bounds().unwrap();
+            let moved = y.world_bounds().unwrap();
+            assert!((moved.aabb.min[0] - local.aabb.min[0] - 10.0).abs() < 1e-5);
+            x.update_uniform(&queue, glam::Mat4::IDENTITY);
+            y.update_uniform(&queue, glam::Mat4::IDENTITY);
+        }
+        queue.submit([]);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert!(scope.pop().await.is_none());
+    });
+}

@@ -8,6 +8,10 @@ use wgpu::{Device, Queue, TextureFormat};
 
 use crate::{
     error::TextureError,
+    geometry::{CUBE_INDICES, CUBE_VERTICES},
+    mesh::Mesh,
+    mesh_data::{MeshData, MeshError},
+    procedural,
     sampler::{SamplerConfig, TextureSampler},
     texture::GpuTexture,
 };
@@ -19,8 +23,48 @@ enum TextureKey {
         format: TextureFormat,
     },
 
+    Imported {
+        path: PathBuf,
+        image: usize,
+    },
     White,
     Checkerboard,
+}
+
+// Floating-point dimensions are encoded exactly, without quantization.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum MeshKey {
+    Imported {
+        path: PathBuf,
+        mesh: usize,
+        primitive: usize,
+    },
+    LegacyCube,
+    Quad {
+        width: u32,
+        height: u32,
+    },
+    Plane {
+        width: u32,
+        depth: u32,
+        columns: u32,
+        rows: u32,
+    },
+    Cuboid {
+        width: u32,
+        height: u32,
+        depth: u32,
+    },
+    Sphere {
+        radius: u32,
+        segments: u32,
+        stacks: u32,
+    },
+    Cylinder {
+        radius: u32,
+        height: u32,
+        segments: u32,
+    },
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +74,9 @@ pub(crate) struct ResourceCacheStats {
 
     pub(crate) sampler_hits: u64,
     pub(crate) sampler_misses: u64,
+
+    pub(crate) mesh_hits: u64,
+    pub(crate) mesh_misses: u64,
 }
 
 #[derive(Default)]
@@ -38,10 +85,56 @@ pub(crate) struct ResourceCache {
 
     samplers: HashMap<SamplerConfig, Weak<TextureSampler>>,
 
+    meshes: HashMap<MeshKey, Weak<Mesh>>,
+
     stats: ResourceCacheStats,
 }
 
 impl ResourceCache {
+    pub(crate) fn imported_mesh(
+        &mut self,
+        device: &Device,
+        path: &Path,
+        mesh: usize,
+        primitive: usize,
+        data: &MeshData,
+    ) -> Result<Arc<Mesh>, MeshError> {
+        self.get_or_create_mesh(
+            MeshKey::Imported {
+                path: path.to_path_buf(),
+                mesh,
+                primitive,
+            },
+            || Mesh::from_data(device, data),
+        )
+    }
+
+    pub(crate) fn imported_texture(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        path: &Path,
+        image_index: usize,
+        image: &image::RgbaImage,
+    ) -> Result<Arc<GpuTexture>, TextureError> {
+        self.get_or_create_texture(
+            TextureKey::Imported {
+                path: path.to_path_buf(),
+                image: image_index,
+            },
+            || {
+                GpuTexture::from_rgba8(
+                    device,
+                    queue,
+                    image.width(),
+                    image.height(),
+                    image.as_raw(),
+                    TextureFormat::Rgba8UnormSrgb,
+                )
+            },
+        )
+    }
+
     pub(crate) fn new() -> Self {
         Self::default()
     }
@@ -142,8 +235,122 @@ impl ResourceCache {
 
         sampler
     }
+    fn get_or_create_mesh(
+        &mut self,
+        key: MeshKey,
+        create: impl FnOnce() -> Result<Mesh, MeshError>,
+    ) -> Result<Arc<Mesh>, MeshError> {
+        if let Some(mesh) = self.meshes.get(&key).and_then(Weak::upgrade) {
+            self.stats.mesh_hits += 1;
+            return Ok(mesh);
+        }
+
+        self.stats.mesh_misses += 1;
+        let mesh = Arc::new(create()?);
+        self.meshes.insert(key, Arc::downgrade(&mesh));
+        Ok(mesh)
+    }
+
+    pub(crate) fn legacy_cube_mesh(&mut self, device: &Device) -> Result<Arc<Mesh>, MeshError> {
+        self.get_or_create_mesh(MeshKey::LegacyCube, || {
+            Mesh::new(device, &CUBE_VERTICES, &CUBE_INDICES)
+        })
+    }
+
+    pub(crate) fn quad_mesh(
+        &mut self,
+        device: &Device,
+        width: f32,
+        height: f32,
+    ) -> Result<Arc<Mesh>, MeshError> {
+        let key = MeshKey::Quad {
+            width: width.to_bits(),
+            height: height.to_bits(),
+        };
+        self.get_or_create_mesh(key, || {
+            Mesh::from_data(device, &procedural::quad(width, height)?)
+        })
+    }
+
+    pub(crate) fn plane_mesh(
+        &mut self,
+        device: &Device,
+        width: f32,
+        depth: f32,
+        columns: u32,
+        rows: u32,
+    ) -> Result<Arc<Mesh>, MeshError> {
+        let key = MeshKey::Plane {
+            width: width.to_bits(),
+            depth: depth.to_bits(),
+            columns,
+            rows,
+        };
+        self.get_or_create_mesh(key, || {
+            Mesh::from_data(device, &procedural::plane(width, depth, columns, rows)?)
+        })
+    }
+
+    pub(crate) fn cuboid_mesh(
+        &mut self,
+        device: &Device,
+        width: f32,
+        height: f32,
+        depth: f32,
+    ) -> Result<Arc<Mesh>, MeshError> {
+        let key = MeshKey::Cuboid {
+            width: width.to_bits(),
+            height: height.to_bits(),
+            depth: depth.to_bits(),
+        };
+        self.get_or_create_mesh(key, || {
+            Mesh::from_data(device, &procedural::cuboid(width, height, depth)?)
+        })
+    }
+
+    pub(crate) fn sphere_mesh(
+        &mut self,
+        device: &Device,
+        radius: f32,
+        segments: u32,
+        stacks: u32,
+    ) -> Result<Arc<Mesh>, MeshError> {
+        let key = MeshKey::Sphere {
+            radius: radius.to_bits(),
+            segments,
+            stacks,
+        };
+        self.get_or_create_mesh(key, || {
+            Mesh::from_data(device, &procedural::uv_sphere(radius, segments, stacks)?)
+        })
+    }
+
+    pub(crate) fn cylinder_mesh(
+        &mut self,
+        device: &Device,
+        radius: f32,
+        height: f32,
+        segments: u32,
+    ) -> Result<Arc<Mesh>, MeshError> {
+        let key = MeshKey::Cylinder {
+            radius: radius.to_bits(),
+            height: height.to_bits(),
+            segments,
+        };
+        self.get_or_create_mesh(key, || {
+            Mesh::from_data(device, &procedural::cylinder(radius, height, segments)?)
+        })
+    }
+
+    pub(crate) fn live_mesh_count(&self) -> usize {
+        self.meshes
+            .values()
+            .filter(|mesh| mesh.strong_count() > 0)
+            .count()
+    }
+
     pub(crate) fn collect_unused(&mut self) -> usize {
-        let previous_count = self.textures.len() + self.samplers.len();
+        let previous_count = self.textures.len() + self.samplers.len() + self.meshes.len();
 
         self.textures
             .retain(|_, texture| texture.strong_count() > 0);
@@ -151,7 +358,9 @@ impl ResourceCache {
         self.samplers
             .retain(|_, sampler| sampler.strong_count() > 0);
 
-        let remaining_count = self.textures.len() + self.samplers.len();
+        self.meshes.retain(|_, mesh| mesh.strong_count() > 0);
+
+        let remaining_count = self.textures.len() + self.samplers.len() + self.meshes.len();
 
         previous_count - remaining_count
     }

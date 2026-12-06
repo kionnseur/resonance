@@ -1,130 +1,95 @@
-use std::fmt;
-
 use wgpu::util::DeviceExt;
 
+use crate::bounds::MeshBounds;
 use crate::geometry::Vertex;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MeshError {
-    EmptyVertices,
-    EmptyIndices,
-    InvalidTriangleIndexCount,
-    IndexOutOfBounds { index: u16, vertex_count: usize },
-    TooManyVertices,
-    TooManyIndices,
-}
-
-impl fmt::Display for MeshError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyVertices => {
-                write!(f, "Mesh contains no vertices")
-            }
-
-            Self::EmptyIndices => {
-                write!(f, "Mesh contains no indices")
-            }
-
-            Self::InvalidTriangleIndexCount => {
-                write!(f, "Triangle index count must be divisible by 3")
-            }
-
-            Self::IndexOutOfBounds {
-                index,
-                vertex_count,
-            } => {
-                write!(
-                    f,
-                    "Index {index} exceeds vertex count \
-                     {vertex_count}"
-                )
-            }
-
-            Self::TooManyVertices => {
-                write!(f, "Mesh contains too many vertices")
-            }
-
-            Self::TooManyIndices => {
-                write!(f, "Mesh contains too many indices")
-            }
-        }
-    }
-}
-
-impl std::error::Error for MeshError {}
+use crate::mesh_data::{MeshData, MeshError, MeshIndices};
 
 pub(crate) struct Mesh {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
-
+    index_format: wgpu::IndexFormat,
     vertex_count: u32,
     index_count: u32,
+    bounds: MeshBounds,
 }
 
 impl Mesh {
+    // Compatibility entry point for existing built-in meshes and tests.
     pub(crate) fn new(
         device: &wgpu::Device,
         vertices: &[Vertex],
         indices: &[u16],
     ) -> Result<Self, MeshError> {
-        Self::validate(vertices, indices)?;
+        let data = MeshData::new(
+            vertices.to_vec(),
+            indices.iter().copied().map(u32::from).collect(),
+        )?;
+        Self::from_data(device, &data)
+    }
 
-        let vertex_count = u32::try_from(vertices.len()).map_err(|_| MeshError::TooManyVertices)?;
+    /// Upload validated CPU geometry without retaining a CPU copy.
+    pub(crate) fn from_data(device: &wgpu::Device, data: &MeshData) -> Result<Self, MeshError> {
+        let vertices = data.vertices();
+        let vertex_bytes: &[u8] = bytemuck::cast_slice(vertices);
+        let (index_bytes, index_format, index_count) = match data.indices() {
+            MeshIndices::U16(indices) => (
+                bytemuck::cast_slice::<u16, u8>(indices),
+                wgpu::IndexFormat::Uint16,
+                indices.len() as u32,
+            ),
+            MeshIndices::U32(indices) => (
+                bytemuck::cast_slice::<u32, u8>(indices),
+                wgpu::IndexFormat::Uint32,
+                indices.len() as u32,
+            ),
+        };
 
-        let index_count = u32::try_from(indices.len()).map_err(|_| MeshError::TooManyIndices)?;
+        // Validate both padded buffer sizes before allocating either GPU buffer.
+        let maximum = device.limits().max_buffer_size;
+        Self::validate_buffer_size("Vertex", vertex_bytes.len(), maximum)?;
+        Self::validate_buffer_size("Index", index_bytes.len(), maximum)?;
 
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Resonance Mesh Vertex Buffer"),
-
-            contents: bytemuck::cast_slice(vertices),
-
+            contents: vertex_bytes,
             usage: wgpu::BufferUsages::VERTEX,
         });
-
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Resonance Mesh Index Buffer"),
-
-            contents: bytemuck::cast_slice(indices),
-
+            contents: index_bytes,
             usage: wgpu::BufferUsages::INDEX,
         });
 
         Ok(Self {
             vertex_buffer,
             index_buffer,
-
-            vertex_count,
+            index_format,
+            // MeshData has already checked that both counts fit in u32.
+            vertex_count: vertices.len() as u32,
             index_count,
+            bounds: data.bounds(),
         })
     }
 
-    fn validate(vertices: &[Vertex], indices: &[u16]) -> Result<(), MeshError> {
-        if vertices.is_empty() {
-            return Err(MeshError::EmptyVertices);
+    fn validate_buffer_size(
+        buffer: &'static str,
+        size: usize,
+        maximum: u64,
+    ) -> Result<(), MeshError> {
+        let alignment = wgpu::COPY_BUFFER_ALIGNMENT;
+        let required = (size as u64).next_multiple_of(alignment);
+        if required > maximum {
+            return Err(MeshError::BufferTooLarge {
+                buffer,
+                required,
+                maximum,
+            });
         }
-
-        if indices.is_empty() {
-            return Err(MeshError::EmptyIndices);
-        }
-
-        if !indices.len().is_multiple_of(3) {
-            return Err(MeshError::InvalidTriangleIndexCount);
-        }
-
-        if vertices.len() > usize::from(u16::MAX) + 1 {
-            return Err(MeshError::TooManyVertices);
-        }
-
-        for &index in indices {
-            if usize::from(index) >= vertices.len() {
-                return Err(MeshError::IndexOutOfBounds {
-                    index,
-                    vertex_count: vertices.len(),
-                });
-            }
-        }
-
         Ok(())
+    }
+
+    pub(crate) fn bounds(&self) -> MeshBounds {
+        self.bounds
     }
 
     pub(crate) fn vertex_count(&self) -> u32 {
@@ -137,9 +102,7 @@ impl Mesh {
 
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-
-        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-
+        pass.set_index_buffer(self.index_buffer.slice(..), self.index_format);
         pass.draw_indexed(0..self.index_count(), 0, 0..1);
     }
 }
@@ -149,25 +112,27 @@ mod tests {
     use super::*;
     use crate::geometry::{QUAD_INDICES, QUAD_VERTICES};
 
+    fn validate(vertices: &[Vertex], indices: &[u16]) -> Result<(), MeshError> {
+        MeshData::new(
+            vertices.to_vec(),
+            indices.iter().copied().map(u32::from).collect(),
+        )
+        .map(|_| ())
+    }
+
     #[test]
     fn valid_quad_is_accepted() {
-        assert_eq!(Mesh::validate(&QUAD_VERTICES, &QUAD_INDICES,), Ok(()),);
+        assert_eq!(validate(&QUAD_VERTICES, &QUAD_INDICES,), Ok(()),);
     }
 
     #[test]
     fn empty_vertices_are_rejected() {
-        assert_eq!(
-            Mesh::validate(&[], &QUAD_INDICES),
-            Err(MeshError::EmptyVertices),
-        );
+        assert_eq!(validate(&[], &QUAD_INDICES), Err(MeshError::EmptyVertices),);
     }
 
     #[test]
     fn empty_indices_are_rejected() {
-        assert_eq!(
-            Mesh::validate(&QUAD_VERTICES, &[]),
-            Err(MeshError::EmptyIndices),
-        );
+        assert_eq!(validate(&QUAD_VERTICES, &[]), Err(MeshError::EmptyIndices),);
     }
 
     #[test]
@@ -175,7 +140,7 @@ mod tests {
         let indices = [0, 1];
 
         assert_eq!(
-            Mesh::validate(&QUAD_VERTICES, &indices,),
+            validate(&QUAD_VERTICES, &indices,),
             Err(MeshError::InvalidTriangleIndexCount),
         );
     }
@@ -185,7 +150,7 @@ mod tests {
         let indices = [0, 1, 4];
 
         assert_eq!(
-            Mesh::validate(&QUAD_VERTICES, &indices,),
+            validate(&QUAD_VERTICES, &indices,),
             Err(MeshError::IndexOutOfBounds {
                 index: 4,
                 vertex_count: 4,
@@ -197,7 +162,7 @@ mod tests {
     fn last_valid_vertex_index_is_accepted() {
         let indices = [0, 2, 3];
 
-        assert_eq!(Mesh::validate(&QUAD_VERTICES, &indices,), Ok(()),);
+        assert_eq!(validate(&QUAD_VERTICES, &indices,), Ok(()),);
     }
 
     #[test]
@@ -236,4 +201,18 @@ mod tests {
 
         assert_eq!(vertices.len() + indices.len(), 188,);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn buffer_limit_accounts_for_padding() {
+    assert!(Mesh::validate_buffer_size("Index", 6, 8).is_ok());
+    assert_eq!(
+        Mesh::validate_buffer_size("Index", 6, 6),
+        Err(MeshError::BufferTooLarge {
+            buffer: "Index",
+            required: 8,
+            maximum: 6
+        })
+    );
 }

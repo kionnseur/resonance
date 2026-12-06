@@ -1,7 +1,6 @@
 use crate::camera::Camera;
 use crate::demo_scene::create_demo_scene;
 use crate::depth::DepthBuffer;
-use crate::geometry::{CUBE_INDICES, CUBE_VERTICES};
 use crate::lighting::{AmbientLight, DirectionalLight, LightingBinding, SceneLighting};
 use crate::material::MaterialBinding;
 use crate::render_object::RenderObject;
@@ -9,7 +8,6 @@ use crate::resource_cache::ResourceCache;
 use crate::sampler::SamplerConfig;
 use crate::uniform::TransformBinding;
 
-use crate::mesh::Mesh;
 use crate::pipeline::create_mesh_pipeline;
 use crate::shader::create_mesh_shader;
 use std::time::Instant;
@@ -47,8 +45,6 @@ pub struct Renderer {
 
     mesh_shader: wgpu::ShaderModule,
     mesh_pipeline: wgpu::RenderPipeline,
-
-    cube_mesh: Mesh,
 
     camera: Camera,
     depth_buffer: DepthBuffer,
@@ -100,9 +96,6 @@ impl Renderer {
             .await?;
 
         let mesh_shader = create_mesh_shader(&device);
-
-        let cube_mesh = Mesh::new(&device, &CUBE_VERTICES, &CUBE_INDICES)
-            .expect("Built-in cube geometry must be valid");
 
         let config = Self::create_surface_config(&surface, &adapter, size.width, size.height)?;
 
@@ -178,7 +171,6 @@ impl Renderer {
             queue,
             mesh_shader,
             mesh_pipeline,
-            cube_mesh,
             transform_layout,
             lighting_layout,
             lighting_binding,
@@ -365,9 +357,30 @@ impl Renderer {
         println!("Max buffer size: {} bytes", limits.max_buffer_size,);
 
         println!("Enabled features: {:?}", self.device.features(),);
-        println!("Mesh vertices: {}", self.cube_mesh.vertex_count(),);
+        println!("Render objects: {}", self.objects.len());
 
-        println!("Mesh indices: {}", self.cube_mesh.index_count(),);
+        for (index, object) in self.objects.iter().enumerate() {
+            let mesh = object.mesh();
+            println!(
+                "Object {}: {} vertices, {} indices",
+                index + 1,
+                mesh.vertex_count(),
+                mesh.index_count(),
+            );
+            let local = mesh.bounds();
+            println!(
+                "  Local AABB: {:?} .. {:?}; sphere: {:?}, radius {:.3}",
+                local.aabb.min, local.aabb.max, local.sphere.center, local.sphere.radius,
+            );
+            if let Some(world) = object.world_bounds() {
+                println!(
+                    "  World AABB: {:?} .. {:?}; sphere: {:?}, radius {:.3}",
+                    world.aabb.min, world.aabb.max, world.sphere.center, world.sphere.radius,
+                );
+            } else {
+                println!("  World bounds unavailable: invalid model matrix");
+            }
+        }
         self.print_resource_cache_info();
         println!("=====================================");
         println!();
@@ -387,6 +400,12 @@ impl Renderer {
             self.resource_cache.live_sampler_count(),
             stats.sampler_hits,
             stats.sampler_misses,
+        );
+        println!(
+            "Mesh cache: {} live, {} hits, {} misses",
+            self.resource_cache.live_mesh_count(),
+            stats.mesh_hits,
+            stats.mesh_misses,
         );
     }
     pub fn render(&mut self, clear_color: [f64; 4]) -> Result<RenderOutcome, RendererError> {
@@ -524,11 +543,12 @@ impl Renderer {
             render_pass.set_bind_group(1, self.lighting_binding.bind_group(), &[]);
 
             for object in &self.objects {
+                let mesh = object.mesh();
                 render_pass.set_bind_group(0, object.bind_group(), &[]);
 
                 render_pass.set_bind_group(2, object.material_bind_group(), &[]);
 
-                self.cube_mesh.draw(&mut render_pass);
+                mesh.draw(&mut render_pass);
             }
         }
 

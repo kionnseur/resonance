@@ -408,6 +408,34 @@ mod tests {
             assert_eq!(mesh.vertex_count(), 4);
             assert_eq!(mesh.index_count(), 6);
 
+            // Force a real Uint32 index buffer with a referenced high index.
+            let mut vertices = vec![QUAD_VERTICES[0]; 65_537];
+            vertices[65_534..].copy_from_slice(&QUAD_VERTICES[1..]);
+            let data = crate::mesh_data::MeshData::new(
+                vertices,
+                vec![0, 65_534, 65_535, 65_535, 65_536, 0],
+            )
+            .unwrap();
+            let wide_mesh = Mesh::from_data(&device, &data).unwrap();
+            assert_eq!(wide_mesh.index_count(), 6);
+
+            // Exercise imported resources with the same production pipeline.
+            let mut cache = crate::resource_cache::ResourceCache::new();
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/models/demo_composite.glb");
+            let model =
+                crate::gltf_import::load(&device, &queue, &material_layout, &mut cache, &path)
+                    .unwrap();
+            let instance = crate::model::ModelInstance::new(
+                Arc::new(model),
+                crate::transform::Transform::default(),
+            );
+            let imported = instance.render_objects(&device, &transform_layout).unwrap();
+            assert_eq!(imported.len(), 3);
+            for object in &imported {
+                object.update_uniform(&queue, glam::Mat4::IDENTITY);
+            }
+
             // Create an offscreen render target.
 
             let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -473,7 +501,13 @@ mod tests {
                 pass.set_bind_group(0, transform_binding.bind_group(), &[]);
                 pass.set_bind_group(1, lighting_binding.bind_group(), &[]);
                 pass.set_bind_group(2, material_binding.bind_group(), &[]);
+                wide_mesh.draw(&mut pass);
                 mesh.draw(&mut pass);
+                for object in &imported {
+                    pass.set_bind_group(0, object.bind_group(), &[]);
+                    pass.set_bind_group(2, object.material_bind_group(), &[]);
+                    object.mesh().draw(&mut pass);
+                }
             }
 
             queue.submit([encoder.finish()]);

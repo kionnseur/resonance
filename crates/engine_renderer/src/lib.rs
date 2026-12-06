@@ -1,17 +1,22 @@
+mod bounds;
 mod camera;
 mod demo_scene;
 mod depth;
 mod error;
 mod geometry;
+mod gltf_import;
 #[cfg(test)]
 mod gpu_resource_tests;
 mod image_data;
 mod lighting;
 mod material;
 mod mesh;
+mod mesh_data;
 mod mipmap;
+mod model;
 mod outcome;
 mod pipeline;
+mod procedural;
 mod render_object;
 mod renderer;
 mod resource_cache;
@@ -27,3 +32,6 @@ pub use error::{RendererError, TextureError};
 pub use outcome::RenderOutcome;
 pub use renderer::Renderer;
 pub use stats::RenderStats;
+
+#[cfg(test)]
+mod chapter6_tests;
