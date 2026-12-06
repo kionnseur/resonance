@@ -5,6 +5,8 @@ use crate::geometry::{CUBE_INDICES, CUBE_VERTICES};
 use crate::lighting::{AmbientLight, DirectionalLight, LightingBinding, SceneLighting};
 use crate::material::MaterialBinding;
 use crate::render_object::RenderObject;
+use crate::resource_cache::ResourceCache;
+use crate::sampler::SamplerConfig;
 use crate::uniform::TransformBinding;
 
 use crate::mesh::Mesh;
@@ -23,7 +25,17 @@ use winit::window::Window;
 
 use crate::RendererError;
 use wgpu::{PresentMode, SurfaceConfiguration};
+// const DEMO_TEXTURE_PATH: Option<&str> = None;
+const DEMO_TEXTURE_PATH: Option<&str> = Some("assets/textures/uv_test.png");
+const DEMO_ADDRESS_MODE_U: wgpu::AddressMode = wgpu::AddressMode::Repeat;
 
+const DEMO_ADDRESS_MODE_V: wgpu::AddressMode = wgpu::AddressMode::Repeat;
+const DEMO_MAG_FILTER: wgpu::FilterMode = wgpu::FilterMode::Linear;
+
+const DEMO_MIN_FILTER: wgpu::FilterMode = wgpu::FilterMode::Linear;
+const DEMO_MIPMAP_FILTER: wgpu::MipmapFilterMode = wgpu::MipmapFilterMode::Linear;
+
+const DEMO_USE_MIPMAPS: bool = true;
 pub struct Renderer {
     instance: wgpu::Instance,
     window: Arc<Window>,
@@ -53,6 +65,7 @@ pub struct Renderer {
     config: SurfaceConfiguration,
     surface_ready: bool,
     stats: RenderStats,
+    resource_cache: ResourceCache,
 }
 
 impl Renderer {
@@ -110,10 +123,36 @@ impl Renderer {
             directional: DirectionalLight::new([-1.0, -2.0, -1.0], [1.0, 1.0, 1.0], 0.7),
         };
 
-        let lighting_binding = LightingBinding::new(&device, &lighting_layout, scene_lighting);
         let material_layout = MaterialBinding::create_layout(&device);
 
-        let objects = create_demo_scene(&device, &transform_layout, &material_layout);
+        // Initialize the renderer resource cache.
+        let mut resource_cache = ResourceCache::new();
+
+        // Configure material texture sampling.
+        let sampler_config = SamplerConfig {
+            address_mode_u: DEMO_ADDRESS_MODE_U,
+            address_mode_v: DEMO_ADDRESS_MODE_V,
+
+            mag_filter: DEMO_MAG_FILTER,
+            min_filter: DEMO_MIN_FILTER,
+
+            mipmap_filter: DEMO_MIPMAP_FILTER,
+
+            lod_max_clamp: if DEMO_USE_MIPMAPS { 32 } else { 0 },
+        };
+
+        // Create the scene using shared resources.
+        let objects = create_demo_scene(
+            &device,
+            &queue,
+            &transform_layout,
+            &material_layout,
+            &mut resource_cache,
+            DEMO_TEXTURE_PATH,
+            sampler_config,
+        )?;
+
+        // Create the mesh pipeline.
         let mesh_pipeline = create_mesh_pipeline(
             &device,
             &mesh_shader,
@@ -126,6 +165,7 @@ impl Renderer {
         if surface_ready {
             surface.configure(&device, &config);
         }
+        let lighting_binding = LightingBinding::new(&device, &lighting_layout, scene_lighting);
 
         // 5. Build the renderer.
         Ok(Self {
@@ -150,6 +190,7 @@ impl Renderer {
             surface_ready,
             stats: RenderStats::default(),
             depth_buffer,
+            resource_cache,
         })
     }
 
@@ -289,7 +330,7 @@ impl Renderer {
             .formats
             .iter()
             .copied()
-            .find(|format| format.is_srgb())
+            .find(|format| format.has_srgb_suffix())
         {
             config.format = format;
         }
@@ -327,10 +368,27 @@ impl Renderer {
         println!("Mesh vertices: {}", self.cube_mesh.vertex_count(),);
 
         println!("Mesh indices: {}", self.cube_mesh.index_count(),);
+        self.print_resource_cache_info();
         println!("=====================================");
         println!();
     }
+    pub fn print_resource_cache_info(&self) {
+        let stats = self.resource_cache.stats();
 
+        println!(
+            "Texture cache: {} live, {} hits, {} misses",
+            self.resource_cache.live_texture_count(),
+            stats.texture_hits,
+            stats.texture_misses,
+        );
+
+        println!(
+            "Sampler cache: {} live, {} hits, {} misses",
+            self.resource_cache.live_sampler_count(),
+            stats.sampler_hits,
+            stats.sampler_misses,
+        );
+    }
     pub fn render(&mut self, clear_color: [f64; 4]) -> Result<RenderOutcome, RendererError> {
         let start = Instant::now();
 
@@ -349,6 +407,9 @@ impl Renderer {
         }
 
         result
+    }
+    pub fn collect_unused_resources(&mut self) -> usize {
+        self.resource_cache.collect_unused()
     }
 
     fn render_internal(&mut self, clear_color: [f64; 4]) -> Result<RenderOutcome, RendererError> {

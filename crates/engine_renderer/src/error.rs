@@ -1,5 +1,89 @@
 use std::error::Error;
 use std::fmt;
+use std::path::PathBuf;
+use wgpu::TextureFormat;
+
+#[derive(Debug)]
+pub enum TextureError {
+    ReadImage {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
+    DecodeImage {
+        path: PathBuf,
+        source: image::ImageError,
+    },
+
+    InvalidDimensions {
+        width: u32,
+        height: u32,
+        maximum: u32,
+    },
+
+    UnsupportedFormat(TextureFormat),
+
+    SizeOverflow,
+
+    InvalidDataLength {
+        expected: usize,
+        actual: usize,
+    },
+}
+
+impl fmt::Display for TextureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReadImage { path, source } => {
+                write!(f, "Failed to read image '{}': {source}", path.display(),)
+            }
+
+            Self::DecodeImage { path, source } => {
+                write!(f, "Failed to decode image '{}': {source}", path.display(),)
+            }
+
+            Self::InvalidDimensions {
+                width,
+                height,
+                maximum,
+            } => {
+                write!(
+                    f,
+                    "Invalid texture dimensions: {width}x{height}, \
+                    maximum supported dimension is {maximum}",
+                )
+            }
+
+            Self::UnsupportedFormat(format) => {
+                write!(f, "Unsupported texture format: {format:?}",)
+            }
+
+            Self::SizeOverflow => {
+                write!(f, "Texture data size overflow")
+            }
+
+            Self::InvalidDataLength { expected, actual } => {
+                write!(
+                    f,
+                    "Invalid texture data length: \
+                    expected {expected} bytes, got {actual}",
+                )
+            }
+        }
+    }
+}
+
+impl Error for TextureError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ReadImage { source, .. } => Some(source),
+
+            Self::DecodeImage { source, .. } => Some(source),
+
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum RendererError {
@@ -9,6 +93,7 @@ pub enum RendererError {
 
     UnsupportedSurface,
     SurfaceValidation,
+    Texture(TextureError),
 }
 
 impl fmt::Display for RendererError {
@@ -33,6 +118,9 @@ impl fmt::Display for RendererError {
             Self::SurfaceValidation => {
                 write!(f, "Surface acquisition validation failed")
             }
+            Self::Texture(error) => {
+                write!(f, "Texture error: {error}")
+            }
         }
     }
 }
@@ -43,12 +131,16 @@ impl Error for RendererError {
             Self::CreateSurface(error) => Some(error),
             Self::RequestAdapter(error) => Some(error),
             Self::RequestDevice(error) => Some(error),
-
+            Self::Texture(error) => Some(error),
             Self::UnsupportedSurface | Self::SurfaceValidation => None,
         }
     }
 }
-
+impl From<TextureError> for RendererError {
+    fn from(error: TextureError) -> Self {
+        Self::Texture(error)
+    }
+}
 impl From<wgpu::CreateSurfaceError> for RendererError {
     fn from(error: wgpu::CreateSurfaceError) -> Self {
         Self::CreateSurface(error)

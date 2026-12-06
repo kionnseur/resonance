@@ -224,15 +224,16 @@ mod tests {
             assert!(determinant > f32::EPSILON);
         }
     }
+
     #[test]
-    fn indexed_quad_uses_156_bytes() {
+    fn indexed_quad_uses_188_bytes() {
         let vertices: &[u8] = bytemuck::cast_slice(&QUAD_VERTICES);
 
         let indices: &[u8] = bytemuck::cast_slice(&QUAD_INDICES);
 
-        assert_eq!(vertices.len(), 144);
+        assert_eq!(vertices.len(), 176);
         assert_eq!(indices.len(), 12);
 
-        assert_eq!(vertices.len() + indices.len(), 156);
+        assert_eq!(vertices.len() + indices.len(), 188,);
     }
 }

@@ -1,5 +1,9 @@
+
 const SHADING_UNLIT: u32 = 0u;
 const SHADING_TOON: u32 = 2u;
+const DEBUG_UV_MODE: u32 = 0u;
+const DEBUG_UV_SCALE: f32 = 1.0;
+const DEBUG_MIP_LEVEL: u32 = 3u;
 
 struct TransformUniform {
     transform: mat4x4<f32>,
@@ -43,10 +47,17 @@ var<uniform> lighting: LightingUniform;
 @group(2) @binding(0)
 var<uniform> material: MaterialUniform;
 
+@group(2) @binding(1)
+var base_color_texture: texture_2d<f32>;
+
+@group(2) @binding(2)
+var base_color_sampler: sampler;
+
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) color: vec3<f32>,
     @location(2) normal: vec3<f32>,
+    @location(3) uv: vec2<f32>,
 }
 
 struct VertexOutput {
@@ -54,6 +65,7 @@ struct VertexOutput {
     @location(0) color: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) world_position: vec3<f32>,
+    @location(3) uv: vec2<f32>,
 }
 
 @vertex
@@ -80,6 +92,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
         input.color,
         world_normal,
         world_position,
+        input.uv,
     );
 }
 
@@ -166,14 +179,83 @@ fn compute_rim(
     );
 }
 
+// Visualize interpolated texture coordinates.
+fn visualize_uv(
+    uv: vec2<f32>,
+) -> vec3<f32> {
+    return vec3<f32>(uv.x, uv.y, 0.0);
+}
+
+// Generate a procedural checkerboard pattern.
+fn visualize_checkerboard(
+    uv: vec2<f32>,
+    cells: f32,
+) -> vec3<f32> {
+    let grid = floor(uv * cells);
+
+    let parity = fract(
+        (grid.x + grid.y) * 0.5
+    ) * 2.0;
+
+    let dark = vec3<f32>(0.05);
+    let light = vec3<f32>(0.85);
+
+    return mix(dark, light, parity);
+}
+
 @fragment
 fn fs_main(
     @location(0) color: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) world_position: vec3<f32>,
+    @location(3) uv: vec2<f32>,
 ) -> @location(0) vec4<f32> {
+    // UV gradient debug mode.
+    if DEBUG_UV_MODE == 1u {
+        return vec4<f32>(
+            visualize_uv(uv),
+            1.0,
+        );
+    }
+
+    // Procedural checkerboard debug mode.
+    if DEBUG_UV_MODE == 2u {
+        return vec4<f32>(
+            visualize_checkerboard(uv, 8.0),
+            1.0,
+        );
+    }
+
+    if DEBUG_UV_MODE == 3u {
+        return visualize_texture(uv * DEBUG_UV_SCALE);
+    }
+    // Display an explicit mip level.
+    if DEBUG_UV_MODE == 4u {
+        return visualize_mip_level(
+            uv * DEBUG_UV_SCALE,
+            DEBUG_MIP_LEVEL,
+        );
+    }
+
+    // Display an approximate LOD heatmap.
+    if DEBUG_UV_MODE == 5u {
+        return visualize_lod(
+            uv * DEBUG_UV_SCALE,
+        );
+    }
+
+    // Sample the material base color texture.
+    let sampled_color = textureSample(
+        base_color_texture,
+        base_color_sampler,
+        uv,
+    ).rgb;
+
+    // Combine vertex color, material tint and texture.
     let surface_color =
-        color * material.base_color;
+        color
+        * material.base_color
+        * sampled_color;
 
     // Unlit materials ignore lighting.
     if material.shading_model == SHADING_UNLIT {
@@ -234,4 +316,80 @@ fn fs_main(
         + rim;
 
     return vec4<f32>(final_color, 1.0);
+}
+
+// Display a specific mip level.
+fn visualize_mip_level(
+    uv: vec2<f32>,
+    requested_level: u32,
+) -> vec4<f32> {
+    let level_count =
+        textureNumLevels(base_color_texture);
+
+    let level = min(
+        requested_level,
+        level_count - 1u,
+    );
+
+    return textureSampleLevel(
+        base_color_texture,
+        base_color_sampler,
+        uv,
+        f32(level),
+    );
+}
+fn visualize_texture(
+    uv: vec2<f32>,
+) -> vec4<f32> {
+    return textureSample(
+        base_color_texture,
+        base_color_sampler,
+        uv,
+    );
+}
+
+// Visualize the approximate texture sampling LOD.
+fn visualize_lod(
+    uv: vec2<f32>,
+) -> vec4<f32> {
+    let dimensions = vec2<f32>(
+        textureDimensions(base_color_texture, 0)
+    );
+
+    let dx = dpdx(uv) * dimensions;
+    let dy = dpdy(uv) * dimensions;
+
+    let rho = max(
+        length(dx),
+        length(dy),
+    );
+
+    let max_level = f32(
+        textureNumLevels(base_color_texture) - 1u
+    );
+
+    let lod = clamp(
+        log2(max(rho, 0.000001)),
+        0.0,
+        max_level,
+    );
+
+    let normalized_lod =
+        lod / max(max_level, 1.0);
+
+    let low_color = vec3<f32>(
+        0.0, 0.2, 1.0
+    );
+
+    let high_color = vec3<f32>(
+        1.0, 0.1, 0.0
+    );
+
+    let color = mix(
+        low_color,
+        high_color,
+        normalized_lod,
+    );
+
+    return vec4<f32>(color, 1.0);
 }

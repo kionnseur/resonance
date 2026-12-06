@@ -26,6 +26,7 @@ impl DepthBuffer {
             },
 
             mip_level_count: 1,
+            texture_binding_view_dimension: None,
             sample_count: 1,
 
             dimension: TextureDimension::D2,

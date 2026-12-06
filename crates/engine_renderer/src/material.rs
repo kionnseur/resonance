@@ -1,4 +1,7 @@
+use crate::sampler::TextureSampler;
+use crate::texture::GpuTexture;
 use bytemuck::{Pod, Zeroable};
+use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
 #[repr(u32)]
@@ -146,31 +149,66 @@ impl MaterialUniform {
         }
     }
 }
+
 pub(crate) struct MaterialBinding {
     bind_group: wgpu::BindGroup,
+
+    // Keep cached resources alive with this material.
+    _texture: Arc<GpuTexture>,
+    _sampler: Arc<TextureSampler>,
 }
+
 impl MaterialBinding {
     pub(crate) fn create_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Material Bind Group Layout"),
 
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
+            entries: &[
+                // Material uniform.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
 
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
 
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
 
-                    has_dynamic_offset: false,
+                        has_dynamic_offset: false,
 
-                    min_binding_size: wgpu::BufferSize::new(
-                        std::mem::size_of::<MaterialUniform>() as u64
-                    ),
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<MaterialUniform>() as u64,
+                        ),
+                    },
+
+                    count: None,
                 },
+                // Base color texture.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
 
-                count: None,
-            }],
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+
+                        view_dimension: wgpu::TextureViewDimension::D2,
+
+                        multisampled: false,
+                    },
+
+                    count: None,
+                },
+                // Base color sampler.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+
+                    count: None,
+                },
+            ],
         })
     }
 
@@ -178,6 +216,8 @@ impl MaterialBinding {
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         material: Material,
+        texture: &Arc<GpuTexture>,
+        sampler: &Arc<TextureSampler>,
     ) -> Self {
         let uniform = MaterialUniform::new(material);
 
@@ -194,13 +234,31 @@ impl MaterialBinding {
 
             layout,
 
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+
+                    resource: buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+
+                    resource: wgpu::BindingResource::TextureView(texture.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+
+                    resource: wgpu::BindingResource::Sampler(sampler.sampler()),
+                },
+            ],
         });
 
-        Self { bind_group }
+        Self {
+            bind_group,
+
+            _texture: Arc::clone(texture),
+            _sampler: Arc::clone(sampler),
+        }
     }
 
     pub(crate) fn bind_group(&self) -> &wgpu::BindGroup {

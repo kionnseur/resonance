@@ -6,18 +6,20 @@ pub(crate) struct Vertex {
     pub position: [f32; 3],
     pub color: [f32; 3],
     pub normal: [f32; 3],
+    pub uv: [f32; 2],
 }
 
 impl Vertex {
-    const fn new(position: [f32; 3], color: [f32; 3], normal: [f32; 3]) -> Self {
+    const fn new(position: [f32; 3], color: [f32; 3], normal: [f32; 3], uv: [f32; 2]) -> Self {
         Self {
             position,
             color,
             normal,
+            uv,
         }
     }
 
-    pub(crate) const ATTRIBUTES: [wgpu::VertexAttribute; 3] = [
+    pub(crate) const ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
         wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Float32x3,
             offset: std::mem::offset_of!(Vertex, position) as wgpu::BufferAddress,
@@ -33,6 +35,11 @@ impl Vertex {
             offset: std::mem::offset_of!(Vertex, normal) as wgpu::BufferAddress,
             shader_location: 2,
         },
+        wgpu::VertexAttribute {
+            offset: std::mem::offset_of!(Vertex, uv) as wgpu::BufferAddress,
+            shader_location: 3,
+            format: wgpu::VertexFormat::Float32x2,
+        },
     ];
 
     pub(crate) const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
@@ -43,14 +50,14 @@ impl Vertex {
         attributes: &Self::ATTRIBUTES,
     };
 }
-const FRONT_COLOR: [f32; 3] = [0.2, 0.4, 1.0];
-const BACK_COLOR: [f32; 3] = [0.6, 0.2, 0.9];
+const FRONT_COLOR: [f32; 3] = [1.0; 3];
+const BACK_COLOR: [f32; 3] = [1.0; 3];
 
-const RIGHT_COLOR: [f32; 3] = [1.0, 0.2, 0.2];
-const LEFT_COLOR: [f32; 3] = [0.2, 0.8, 0.8];
+const RIGHT_COLOR: [f32; 3] = [1.0; 3];
+const LEFT_COLOR: [f32; 3] = [1.0; 3];
 
-const TOP_COLOR: [f32; 3] = [0.2, 0.9, 0.3];
-const BOTTOM_COLOR: [f32; 3] = [1.0, 0.8, 0.2];
+const TOP_COLOR: [f32; 3] = [1.0; 3];
+const BOTTOM_COLOR: [f32; 3] = [1.0; 3];
 
 const FRONT_NORMAL: [f32; 3] = [0.0, 0.0, 1.0];
 const BACK_NORMAL: [f32; 3] = [0.0, 0.0, -1.0];
@@ -63,35 +70,35 @@ const BOTTOM_NORMAL: [f32; 3] = [0.0, -1.0, 0.0];
 
 pub(crate) const CUBE_VERTICES: [Vertex; 24] = [
     // Front face (+Z).
-    Vertex::new([-0.5, -0.5, 0.5], FRONT_COLOR, FRONT_NORMAL),
-    Vertex::new([0.5, -0.5, 0.5], FRONT_COLOR, FRONT_NORMAL),
-    Vertex::new([0.5, 0.5, 0.5], FRONT_COLOR, FRONT_NORMAL),
-    Vertex::new([-0.5, 0.5, 0.5], FRONT_COLOR, FRONT_NORMAL),
+    Vertex::new([-0.5, -0.5, 0.5], FRONT_COLOR, FRONT_NORMAL, [0.0, 1.0]),
+    Vertex::new([0.5, -0.5, 0.5], FRONT_COLOR, FRONT_NORMAL, [1.0, 1.0]),
+    Vertex::new([0.5, 0.5, 0.5], FRONT_COLOR, FRONT_NORMAL, [1.0, 0.0]),
+    Vertex::new([-0.5, 0.5, 0.5], FRONT_COLOR, FRONT_NORMAL, [0.0, 0.0]),
     // Back face (-Z).
-    Vertex::new([0.5, -0.5, -0.5], BACK_COLOR, BACK_NORMAL),
-    Vertex::new([-0.5, -0.5, -0.5], BACK_COLOR, BACK_NORMAL),
-    Vertex::new([-0.5, 0.5, -0.5], BACK_COLOR, BACK_NORMAL),
-    Vertex::new([0.5, 0.5, -0.5], BACK_COLOR, BACK_NORMAL),
+    Vertex::new([0.5, -0.5, -0.5], BACK_COLOR, BACK_NORMAL, [0.0, 1.0]),
+    Vertex::new([-0.5, -0.5, -0.5], BACK_COLOR, BACK_NORMAL, [1.0, 1.0]),
+    Vertex::new([-0.5, 0.5, -0.5], BACK_COLOR, BACK_NORMAL, [1.0, 0.0]),
+    Vertex::new([0.5, 0.5, -0.5], BACK_COLOR, BACK_NORMAL, [0.0, 0.0]),
     // Right face (+X).
-    Vertex::new([0.5, -0.5, 0.5], RIGHT_COLOR, RIGHT_NORMAL),
-    Vertex::new([0.5, -0.5, -0.5], RIGHT_COLOR, RIGHT_NORMAL),
-    Vertex::new([0.5, 0.5, -0.5], RIGHT_COLOR, RIGHT_NORMAL),
-    Vertex::new([0.5, 0.5, 0.5], RIGHT_COLOR, RIGHT_NORMAL),
+    Vertex::new([0.5, -0.5, 0.5], RIGHT_COLOR, RIGHT_NORMAL, [0.0, 1.0]),
+    Vertex::new([0.5, -0.5, -0.5], RIGHT_COLOR, RIGHT_NORMAL, [1.0, 1.0]),
+    Vertex::new([0.5, 0.5, -0.5], RIGHT_COLOR, RIGHT_NORMAL, [1.0, 0.0]),
+    Vertex::new([0.5, 0.5, 0.5], RIGHT_COLOR, RIGHT_NORMAL, [0.0, 0.0]),
     // Left face (-X).
-    Vertex::new([-0.5, -0.5, -0.5], LEFT_COLOR, LEFT_NORMAL),
-    Vertex::new([-0.5, -0.5, 0.5], LEFT_COLOR, LEFT_NORMAL),
-    Vertex::new([-0.5, 0.5, 0.5], LEFT_COLOR, LEFT_NORMAL),
-    Vertex::new([-0.5, 0.5, -0.5], LEFT_COLOR, LEFT_NORMAL),
+    Vertex::new([-0.5, -0.5, -0.5], LEFT_COLOR, LEFT_NORMAL, [0.0, 1.0]),
+    Vertex::new([-0.5, -0.5, 0.5], LEFT_COLOR, LEFT_NORMAL, [1.0, 1.0]),
+    Vertex::new([-0.5, 0.5, 0.5], LEFT_COLOR, LEFT_NORMAL, [1.0, 0.0]),
+    Vertex::new([-0.5, 0.5, -0.5], LEFT_COLOR, LEFT_NORMAL, [0.0, 0.0]),
     // Top face (+Y).
-    Vertex::new([-0.5, 0.5, 0.5], TOP_COLOR, TOP_NORMAL),
-    Vertex::new([0.5, 0.5, 0.5], TOP_COLOR, TOP_NORMAL),
-    Vertex::new([0.5, 0.5, -0.5], TOP_COLOR, TOP_NORMAL),
-    Vertex::new([-0.5, 0.5, -0.5], TOP_COLOR, TOP_NORMAL),
+    Vertex::new([-0.5, 0.5, 0.5], TOP_COLOR, TOP_NORMAL, [0.0, 1.0]),
+    Vertex::new([0.5, 0.5, 0.5], TOP_COLOR, TOP_NORMAL, [1.0, 1.0]),
+    Vertex::new([0.5, 0.5, -0.5], TOP_COLOR, TOP_NORMAL, [1.0, 0.0]),
+    Vertex::new([-0.5, 0.5, -0.5], TOP_COLOR, TOP_NORMAL, [0.0, 0.0]),
     // Bottom face (-Y).
-    Vertex::new([-0.5, -0.5, -0.5], BOTTOM_COLOR, BOTTOM_NORMAL),
-    Vertex::new([0.5, -0.5, -0.5], BOTTOM_COLOR, BOTTOM_NORMAL),
-    Vertex::new([0.5, -0.5, 0.5], BOTTOM_COLOR, BOTTOM_NORMAL),
-    Vertex::new([-0.5, -0.5, 0.5], BOTTOM_COLOR, BOTTOM_NORMAL),
+    Vertex::new([-0.5, -0.5, -0.5], BOTTOM_COLOR, BOTTOM_NORMAL, [0.0, 1.0]),
+    Vertex::new([0.5, -0.5, -0.5], BOTTOM_COLOR, BOTTOM_NORMAL, [1.0, 1.0]),
+    Vertex::new([0.5, -0.5, 0.5], BOTTOM_COLOR, BOTTOM_NORMAL, [1.0, 0.0]),
+    Vertex::new([-0.5, -0.5, 0.5], BOTTOM_COLOR, BOTTOM_NORMAL, [0.0, 0.0]),
 ];
 
 pub(crate) const CUBE_INDICES: [u16; 36] = [
@@ -106,20 +113,20 @@ pub(crate) const CUBE_INDICES: [u16; 36] = [
 
 #[cfg(test)]
 pub(crate) const TRIANGLE_VERTICES: [Vertex; 3] = [
-    Vertex::new([-0.5, -0.5, 0.0], [1.0, 0.0, 0.0], FRONT_NORMAL),
-    Vertex::new([0.5, -0.5, 0.0], [0.0, 1.0, 0.0], FRONT_NORMAL),
-    Vertex::new([0.0, 0.5, 0.0], [0.0, 0.0, 1.0], FRONT_NORMAL),
+    Vertex::new([-0.5, -0.5, 0.0], [1.0, 0.0, 0.0], FRONT_NORMAL, [0.0, 1.0]),
+    Vertex::new([0.5, -0.5, 0.0], [0.0, 1.0, 0.0], FRONT_NORMAL, [1.0, 1.0]),
+    Vertex::new([0.0, 0.5, 0.0], [0.0, 0.0, 1.0], FRONT_NORMAL, [0.5, 0.0]),
 ];
 
 #[cfg(test)]
 pub(crate) const QUAD_VERTICES: [Vertex; 4] = [
-    Vertex::new([-0.5, -0.5, 0.0], [1.0, 0.0, 0.0], FRONT_NORMAL),
-    Vertex::new([0.5, -0.5, 0.0], [0.0, 1.0, 0.0], FRONT_NORMAL),
-    Vertex::new([0.5, 0.5, 0.0], [0.0, 0.0, 1.0], FRONT_NORMAL),
-    Vertex::new([-0.5, 0.5, 0.0], [1.0, 1.0, 0.0], FRONT_NORMAL),
+    Vertex::new([-0.5, -0.5, 0.0], [1.0, 0.0, 0.0], FRONT_NORMAL, [0.0, 1.0]),
+    Vertex::new([0.5, -0.5, 0.0], [0.0, 1.0, 0.0], FRONT_NORMAL, [1.0, 1.0]),
+    Vertex::new([0.5, 0.5, 0.0], [0.0, 0.0, 1.0], FRONT_NORMAL, [1.0, 0.0]),
+    Vertex::new([-0.5, 0.5, 0.0], [1.0, 1.0, 0.0], FRONT_NORMAL, [0.0, 0.0]),
 ];
 #[cfg(test)]
-pub(crate) const QUAD_INDICES: [u16; 6] = [0, 1, 2, 0, 2, 3];
+pub(crate) const QUAD_INDICES: [u16; 6] = [0, 1, 2, 2, 3, 0];
 
 #[cfg(test)]
 mod tests {
@@ -128,19 +135,20 @@ mod tests {
 
     #[test]
     fn vertex_has_expected_memory_size() {
-        assert_eq!(std::mem::size_of::<Vertex>(), 36);
+        assert_eq!(std::mem::size_of::<Vertex>(), 44);
     }
     #[test]
     fn vertex_fields_have_expected_offsets() {
         assert_eq!(std::mem::offset_of!(Vertex, position), 0);
         assert_eq!(std::mem::offset_of!(Vertex, color), 12);
         assert_eq!(std::mem::offset_of!(Vertex, normal), 24);
+        assert_eq!(std::mem::offset_of!(Vertex, uv), 36);
     }
     #[test]
     fn vertex_layout_has_expected_attributes() {
         let attributes = Vertex::LAYOUT.attributes;
 
-        assert_eq!(attributes.len(), 3);
+        assert_eq!(attributes.len(), 4);
 
         assert_eq!(attributes[0].shader_location, 0);
         assert_eq!(attributes[0].offset, 0);
@@ -153,14 +161,19 @@ mod tests {
         assert_eq!(attributes[2].shader_location, 2);
         assert_eq!(attributes[2].offset, 24);
         assert_eq!(attributes[2].format, wgpu::VertexFormat::Float32x3,);
+
+        assert_eq!(attributes[3].shader_location, 3);
+        assert_eq!(attributes[3].offset, 36);
+        assert_eq!(attributes[3].format, wgpu::VertexFormat::Float32x2,);
     }
 
     #[test]
-    fn triangle_vertex_data_uses_108_bytes() {
+    fn triangle_vertex_data_uses_132_bytes() {
         let bytes: &[u8] = bytemuck::cast_slice(&TRIANGLE_VERTICES);
 
-        assert_eq!(bytes.len(), 108);
+        assert_eq!(bytes.len(), 132);
     }
+
     #[test]
     fn cube_vertex_normals_are_unit_vectors() {
         const EPSILON: f32 = 1e-5;
@@ -209,6 +222,29 @@ mod tests {
                 assert!(
                     normal.abs_diff_eq(expected_normal, EPSILON),
                     "Expected {expected_normal:?}, got {normal:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn cube_uv_coordinates_are_normalized() {
+        for vertex in &CUBE_VERTICES {
+            for coordinate in vertex.uv {
+                assert!(coordinate.is_finite());
+                assert!((0.0..=1.0).contains(&coordinate));
+            }
+        }
+    }
+
+    #[test]
+    fn every_cube_face_contains_all_uv_corners() {
+        let expected = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+
+        for (face_index, face) in CUBE_VERTICES.as_chunks::<4>().0.iter().enumerate() {
+            for uv in expected {
+                assert!(
+                    face.iter().any(|vertex| vertex.uv == uv),
+                    "Face {face_index} is missing UV {uv:?}",
                 );
             }
         }

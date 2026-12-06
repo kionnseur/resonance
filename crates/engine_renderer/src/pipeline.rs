@@ -27,6 +27,7 @@ pub(crate) fn create_mesh_pipeline(
             Some(lighting_layout),
             Some(material_layout),
         ],
+
         immediate_size: 0,
     });
     device.create_render_pipeline(&RenderPipelineDescriptor {
@@ -86,21 +87,23 @@ pub(crate) fn create_mesh_pipeline(
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
-
     use crate::geometry::{QUAD_INDICES, QUAD_VERTICES};
     use crate::lighting::{AmbientLight, DirectionalLight, LightingBinding, SceneLighting};
     use crate::material::{Material, MaterialBinding};
     use crate::mesh::Mesh;
+    use crate::sampler::TextureSampler;
     use crate::shader::create_mesh_shader;
+    use crate::texture::GpuTexture;
     use crate::uniform::TransformBinding;
+    use std::sync::Arc;
 
     async fn render_lighting_pixel(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         lighting: SceneLighting,
         material: Material,
+        texture: &Arc<GpuTexture>,
     ) -> [u8; 4] {
         const WIDTH: u32 = 64;
         const HEIGHT: u32 = 64;
@@ -124,7 +127,14 @@ mod tests {
 
         let lighting_binding = LightingBinding::new(device, &lighting_layout, lighting);
 
-        let material_binding = MaterialBinding::new(device, &material_layout, material);
+        let sampler = Arc::new(TextureSampler::new(
+            device,
+            wgpu::AddressMode::ClampToEdge,
+            wgpu::AddressMode::ClampToEdge,
+        ));
+
+        let material_binding =
+            MaterialBinding::new(device, &material_layout, material, texture, &sampler);
 
         let pipeline = create_mesh_pipeline(
             device,
@@ -168,6 +178,7 @@ mod tests {
             size: extent,
 
             mip_level_count: 1,
+            texture_binding_view_dimension: None,
             sample_count: 1,
 
             dimension: wgpu::TextureDimension::D2,
@@ -363,8 +374,22 @@ mod tests {
                 LightingBinding::new(&device, &lighting_layout, SceneLighting::default());
             let material_layout = MaterialBinding::create_layout(&device);
 
-            let material_binding =
-                MaterialBinding::new(&device, &material_layout, Material::default());
+            let white_texture = Arc::new(GpuTexture::white(&device, &queue));
+
+            let sampler = Arc::new(TextureSampler::new(
+                &device,
+                wgpu::AddressMode::ClampToEdge,
+                wgpu::AddressMode::ClampToEdge,
+            ));
+
+            let material_binding = MaterialBinding::new(
+                &device,
+                &material_layout,
+                Material::default(),
+                &white_texture,
+                &sampler,
+            );
+
             let pipeline = create_mesh_pipeline(
                 &device,
                 &shader,
@@ -393,7 +418,7 @@ mod tests {
                     height: 64,
                     depth_or_array_layers: 1,
                 },
-
+                texture_binding_view_dimension: None,
                 mip_level_count: 1,
                 sample_count: 1,
 
@@ -448,7 +473,6 @@ mod tests {
                 pass.set_bind_group(0, transform_binding.bind_group(), &[]);
                 pass.set_bind_group(1, lighting_binding.bind_group(), &[]);
                 pass.set_bind_group(2, material_binding.bind_group(), &[]);
-
                 mesh.draw(&mut pass);
             }
 
@@ -504,8 +528,21 @@ mod tests {
 
             let material_layout = MaterialBinding::create_layout(&device);
 
-            let material_binding =
-                MaterialBinding::new(&device, &material_layout, Material::default());
+            let white_texture = Arc::new(GpuTexture::white(&device, &queue));
+
+            let sampler = Arc::new(TextureSampler::new(
+                &device,
+                wgpu::AddressMode::ClampToEdge,
+                wgpu::AddressMode::ClampToEdge,
+            ));
+
+            let material_binding = MaterialBinding::new(
+                &device,
+                &material_layout,
+                Material::default(),
+                &white_texture,
+                &sampler,
+            );
 
             let pipeline = create_mesh_pipeline(
                 &device,
@@ -557,6 +594,7 @@ mod tests {
                 label: Some("Depth Test Color Texture"),
                 size: extent,
                 mip_level_count: 1,
+                texture_binding_view_dimension: None,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
@@ -699,6 +737,7 @@ mod tests {
             );
         });
     }
+
     fn assert_pixel_near(actual: [u8; 4], expected: [u8; 4], tolerance: u8, scenario: &str) {
         for channel in 0..3 {
             assert!(
@@ -841,11 +880,112 @@ mod tests {
                 ),
             ];
 
+            let white_texture = Arc::new(GpuTexture::white(&device, &queue));
+
             for (name, lighting, material, expected) in cases {
-                let pixel = render_lighting_pixel(&device, &queue, lighting, material).await;
+                let pixel =
+                    render_lighting_pixel(&device, &queue, lighting, material, &white_texture)
+                        .await;
 
                 assert_pixel_near(pixel, expected, 1, name);
             }
+
+            // Test linear texture sampling and material modulation.
+            let linear_texture = Arc::new(
+                GpuTexture::from_rgba8(
+                    &device,
+                    &queue,
+                    1,
+                    1,
+                    &[255, 128, 64, 255],
+                    wgpu::TextureFormat::Rgba8Unorm,
+                )
+                .expect("Failed to create linear test texture"),
+            );
+
+            let textured_material = Material {
+                base_color: [0.5, 1.0, 0.25],
+                ..Material::UNLIT
+            };
+
+            let pixel = render_lighting_pixel(
+                &device,
+                &queue,
+                dark_scene,
+                textured_material,
+                &linear_texture,
+            )
+            .await;
+
+            assert_pixel_near(pixel, [128, 128, 16, 255], 1, "Linear texture modulation");
+
+            // Test automatic sRGB decoding.
+            let srgb_texture = Arc::new(
+                GpuTexture::from_rgba8(
+                    &device,
+                    &queue,
+                    1,
+                    1,
+                    &[128, 128, 128, 255],
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                )
+                .expect("Failed to create sRGB test texture"),
+            );
+
+            let pixel =
+                render_lighting_pixel(&device, &queue, dark_scene, Material::UNLIT, &srgb_texture)
+                    .await;
+
+            assert_pixel_near(pixel, [55, 55, 55, 255], 1, "sRGB texture decoding");
+
+            // Test texture contribution under ambient lighting.
+            let pixel = render_lighting_pixel(
+                &device,
+                &queue,
+                ambient_scene,
+                Material::MATTE,
+                &linear_texture,
+            )
+            .await;
+
+            assert_pixel_near(pixel, [64, 32, 16, 255], 1, "Textured ambient lighting");
+            let mut pixels = Vec::with_capacity(1024 * 1024 * 4);
+
+            for y in 0_u32..1024 {
+                for x in 0_u32..1024 {
+                    let value = if (x + y).is_multiple_of(2) { 0 } else { 255 };
+
+                    pixels.extend_from_slice(&[value, value, value, 255]);
+                }
+            }
+
+            let mipmapped_texture = Arc::new(
+                GpuTexture::from_rgba8(
+                    &device,
+                    &queue,
+                    1024,
+                    1024,
+                    &pixels,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                )
+                .expect("Failed to create mipmapped texture"),
+            );
+
+            let pixel = render_lighting_pixel(
+                &device,
+                &queue,
+                dark_scene,
+                Material::UNLIT,
+                &mipmapped_texture,
+            )
+            .await;
+
+            assert_pixel_near(
+                pixel,
+                [128, 128, 128, 255],
+                1,
+                "Mipmapped checkerboard minification",
+            );
         });
     }
 }

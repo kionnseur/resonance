@@ -187,7 +187,12 @@ mod tests {
 
         let arguments = &entry.function.arguments;
 
-        let expected_inputs = [("color", 0), ("normal", 1), ("world_position", 2)];
+        let expected_inputs = [
+            ("color", 0),
+            ("normal", 1),
+            ("world_position", 2),
+            ("uv", 3),
+        ];
 
         assert_eq!(arguments.len(), expected_inputs.len());
 
@@ -243,7 +248,7 @@ mod tests {
             panic!("Vertex input must be a structure");
         };
 
-        let expected_attributes = [("position", 0), ("color", 1), ("normal", 2)];
+        let expected_attributes = [("position", 0), ("color", 1), ("normal", 2), ("uv", 3)];
         assert_eq!(members.len(), expected_attributes.len(),);
 
         for (name, location) in expected_attributes {
@@ -350,5 +355,82 @@ mod tests {
                 ("rim_power", offset_of!(MaterialUniform, rim_power)),
             ],
         );
+    }
+
+    #[test]
+    fn shader_has_base_color_texture_binding() {
+        let module = parse_mesh_shader();
+
+        let texture = module
+            .global_variables
+            .iter()
+            .find_map(|(_, variable)| {
+                (variable.name.as_deref() == Some("base_color_texture")).then_some(variable)
+            })
+            .expect("Missing base color texture");
+
+        let binding = texture.binding.as_ref().expect("Missing texture binding");
+
+        assert_eq!(binding.group, 2);
+        assert_eq!(binding.binding, 1);
+
+        assert_eq!(texture.space, naga::AddressSpace::Handle,);
+
+        assert!(matches!(
+            &module.types[texture.ty].inner,
+            naga::TypeInner::Image {
+                dim: naga::ImageDimension::D2,
+                arrayed: false,
+                class: naga::ImageClass::Sampled {
+                    kind: naga::ScalarKind::Float,
+                    multi: false,
+                },
+            }
+        ));
+    }
+
+    #[test]
+    fn shader_has_base_color_sampler_binding() {
+        let module = parse_mesh_shader();
+
+        let sampler = module
+            .global_variables
+            .iter()
+            .find_map(|(_, variable)| {
+                (variable.name.as_deref() == Some("base_color_sampler")).then_some(variable)
+            })
+            .expect("Missing base color sampler");
+
+        let binding = sampler.binding.as_ref().expect("Missing sampler binding");
+
+        assert_eq!(binding.group, 2);
+        assert_eq!(binding.binding, 2);
+
+        assert_eq!(sampler.space, naga::AddressSpace::Handle,);
+
+        assert!(matches!(
+            &module.types[sampler.ty].inner,
+            naga::TypeInner::Sampler { comparison: false }
+        ));
+    }
+
+    #[test]
+    fn mesh_shader_uses_exactly_five_resource_bindings() {
+        let module = parse_mesh_shader();
+
+        let mut actual: Vec<_> = module
+            .global_variables
+            .iter()
+            .filter_map(|(_, variable)| {
+                variable
+                    .binding
+                    .as_ref()
+                    .map(|binding| (binding.group, binding.binding))
+            })
+            .collect();
+
+        actual.sort_unstable();
+
+        assert_eq!(actual, [(0, 0), (1, 0), (2, 0), (2, 1), (2, 2),],);
     }
 }
