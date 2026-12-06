@@ -181,3 +181,75 @@ pub(crate) fn animate(world: &mut World, dt: Duration) -> Result<(), HierarchyEr
     }
     Ok(())
 }
+
+/// A moving root in the optional performance scene.
+#[derive(Clone, Copy)]
+struct PerformanceMotion {
+    origin: Vec3,
+    phase: f32,
+}
+
+/// Populate a separate scene using the already registered composite asset.
+pub(crate) fn load_performance(
+    world: &mut World,
+    scenes: &mut SceneRegistry,
+) -> Result<SceneId, SimulationError> {
+    let mut prepared = Vec::with_capacity(900);
+    for z in -15..15 {
+        for x in -15..15 {
+            let origin = Vec3::new(x as f32 * 4.0, -0.5, z as f32 * 4.0 - 8.0);
+            let local = transform(origin, 0.7).map_err(SimulationError::Hierarchy)?;
+            prepared.push((origin, local));
+        }
+    }
+    let scene = scenes
+        .create("Culling performance demo")
+        .map_err(SimulationError::Scene)?;
+    let mut entities = Vec::with_capacity(prepared.len());
+    for (index, (origin, local)) in prepared.into_iter().enumerate() {
+        let entity = world.spawn((
+            local,
+            GlobalTransform::from_root(local),
+            ModelAppearance(DEMO_MODEL),
+        ));
+        if index % 20 == 0 {
+            world
+                .insert_one(entity, PerformanceMotion { origin, phase: 0.0 })
+                .expect("new performance entity");
+        }
+        entities.push(entity);
+    }
+    if let Err(error) = scenes.assign(world, &entities, Some(scene)) {
+        for entity in entities {
+            world.despawn(entity).expect("new performance entity");
+        }
+        scenes
+            .unload(world, scene)
+            .expect("empty performance scene");
+        return Err(SimulationError::Scene(error));
+    }
+    Ok(scene)
+}
+
+/// Animate a small fraction of the scene independently of camera visibility.
+pub(crate) fn animate_performance(world: &mut World, dt: Duration) -> Result<(), HierarchyError> {
+    let mut updates = Vec::new();
+    for (entity, motion) in world.query::<(Entity, &PerformanceMotion)>().iter() {
+        let phase = (motion.phase + dt.as_secs_f32() * 0.7).rem_euclid(std::f32::consts::TAU);
+        if phase == motion.phase {
+            continue;
+        }
+        let local = LocalTransform::from_trs(
+            motion.origin + Vec3::new(0.7 * phase.sin(), 0.4 * (1.0 - phase.cos()), 0.0),
+            Quat::from_rotation_y(phase),
+            Vec3::splat(0.7),
+        )?;
+        updates.push((entity, PerformanceMotion { phase, ..*motion }, local));
+    }
+    for (entity, motion, local) in updates {
+        world
+            .insert(entity, (motion, local))
+            .map_err(|_| HierarchyError::MissingEntity(entity))?;
+    }
+    Ok(())
+}

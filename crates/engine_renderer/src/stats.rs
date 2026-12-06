@@ -2,6 +2,44 @@ use std::time::Duration;
 
 use crate::RenderOutcome;
 
+/// Work recorded for one presented frame, or accumulated across frames.
+/// Counts refer to render objects, not triangles or visible pixels.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct VisibilityStats {
+    pub candidates: u64,
+    pub selected: u64,
+    pub primitive_tests: u64,
+    pub aggregate_tests: u64,
+    pub aggregate_accepted: u64,
+    pub aggregate_rejected: u64,
+    pub draw_calls: u64,
+    pub uniform_uploads: u64,
+    pub selection_time: Duration,
+}
+
+impl VisibilityStats {
+    /// Number of candidates omitted from the render list.
+    pub fn culled(&self) -> u64 {
+        self.candidates.saturating_sub(self.selected)
+    }
+
+    pub fn culling_ratio(&self) -> Option<f64> {
+        (self.candidates != 0).then(|| self.culled() as f64 / self.candidates as f64)
+    }
+
+    fn accumulate(&mut self, frame: Self) {
+        self.candidates += frame.candidates;
+        self.selected += frame.selected;
+        self.primitive_tests += frame.primitive_tests;
+        self.aggregate_tests += frame.aggregate_tests;
+        self.aggregate_accepted += frame.aggregate_accepted;
+        self.aggregate_rejected += frame.aggregate_rejected;
+        self.draw_calls += frame.draw_calls;
+        self.uniform_uploads += frame.uniform_uploads;
+        self.selection_time += frame.selection_time;
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RenderStats {
     attempts: u64,
@@ -12,9 +50,39 @@ pub struct RenderStats {
     failed: u64,
 
     cpu_time: Duration,
+    last_visibility: Option<VisibilityStats>,
+    visibility_totals: VisibilityStats,
+    visibility_frames: u64,
 }
 
 impl RenderStats {
+    pub(crate) fn record_visibility(&mut self, frame: VisibilityStats) {
+        self.last_visibility = Some(frame);
+        self.visibility_totals.accumulate(frame);
+        self.visibility_frames += 1;
+    }
+
+    /// Most recent presented frame since reset; skipped attempts do not replace it.
+    pub fn last_visibility(&self) -> Option<VisibilityStats> {
+        self.last_visibility
+    }
+
+    pub fn visibility_totals(&self) -> VisibilityStats {
+        self.visibility_totals
+    }
+
+    pub fn visibility_frames(&self) -> u64 {
+        self.visibility_frames
+    }
+
+    pub fn average_selection_time(&self) -> Option<Duration> {
+        (self.visibility_frames != 0).then(|| {
+            Duration::from_secs_f64(
+                self.visibility_totals.selection_time.as_secs_f64() / self.visibility_frames as f64,
+            )
+        })
+    }
+
     pub fn record(&mut self, outcome: RenderOutcome, elapsed: Duration) {
         self.attempts += 1;
         self.cpu_time += elapsed;

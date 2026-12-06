@@ -545,3 +545,321 @@ fn dynamic_model_pose_preserves_bindings_and_shared_resources() {
         assert_eq!(cache.live_mesh_count(), 0);
     });
 }
+
+// Read the entire offscreen target, using the production mesh pipeline.
+async fn render_selected_pixels(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipeline: &wgpu::RenderPipeline,
+    lighting_binding: &crate::lighting::LightingBinding,
+    selected: &[&crate::render_object::RenderObject],
+) -> Vec<u8> {
+    use crate::depth::DepthBuffer;
+    const WIDTH: u32 = 64;
+    const HEIGHT: u32 = 64;
+    const BYTES_PER_ROW: u32 = WIDTH * 4;
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    for object in selected {
+        object.update_uniform(queue, glam::Mat4::IDENTITY);
+    }
+    let extent = wgpu::Extent3d {
+        width: WIDTH,
+        height: HEIGHT,
+        depth_or_array_layers: 1,
+    };
+
+    // Offscreen linear render target.
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Culling Test Texture"),
+
+        size: extent,
+
+        mip_level_count: 1,
+        texture_binding_view_dimension: None,
+        sample_count: 1,
+
+        dimension: wgpu::TextureDimension::D2,
+
+        format,
+
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+
+        view_formats: &[],
+    });
+
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let depth_buffer = DepthBuffer::new(device, WIDTH, HEIGHT);
+
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Culling Test Readback"),
+
+        size: u64::from(BYTES_PER_ROW) * u64::from(HEIGHT),
+
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+
+        mapped_at_creation: false,
+    });
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("Culling Test Encoder"),
+    });
+
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Culling Test Pass"),
+
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 1.0,
+                        g: 0.0,
+                        b: 1.0,
+                        a: 1.0,
+                    }),
+
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_buffer.view(),
+
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+
+                    store: wgpu::StoreOp::Discard,
+                }),
+
+                stencil_ops: None,
+            }),
+
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        pass.set_pipeline(pipeline);
+
+        pass.set_bind_group(1, lighting_binding.bind_group(), &[]);
+        for object in selected {
+            pass.set_bind_group(0, object.bind_group(), &[]);
+            pass.set_bind_group(2, object.material_bind_group(), &[]);
+            object.mesh().draw(&mut pass);
+        }
+    }
+
+    // Copy the GPU texture into a readable buffer.
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(BYTES_PER_ROW),
+                rows_per_image: Some(HEIGHT),
+            },
+        },
+        extent,
+    );
+
+    queue.submit([encoder.finish()]);
+
+    let slice = readback.slice(..);
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        sender.send(result).expect("Readback receiver disconnected");
+    });
+
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("GPU polling failed");
+
+    receiver
+        .recv()
+        .expect("Readback callback failed")
+        .expect("Buffer mapping failed");
+
+    let data = slice
+        .get_mapped_range()
+        .expect("Failed to access mapped buffer range");
+
+    let pixels = data.to_vec();
+    drop(data);
+    readback.unmap();
+    assert!(scope.pop().await.is_none());
+    pixels
+}
+
+#[test]
+#[ignore = "Requires a compatible GPU adapter"]
+fn culling_modes_preserve_offscreen_pixels_and_dynamic_bounds() {
+    use crate::{
+        Frustum, Visibility, VisibilityStats,
+        geometry::{QUAD_INDICES, QUAD_VERTICES},
+        gltf_import,
+        lighting::{LightingBinding, SceneLighting},
+        mesh::Mesh,
+        model::{ModelInstance, ModelInstanceId},
+        pipeline::create_mesh_pipeline,
+        render_object::RenderObject,
+        renderer::select_render_objects,
+        sampler::TextureSampler,
+        shader::create_mesh_shader,
+        transform::Transform,
+        uniform::TransformBinding,
+    };
+    use glam::{Mat4, Vec3};
+    use std::collections::BTreeMap;
+
+    pollster::block_on(async {
+        let (device, queue) = create_test_device().await;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut cache = ResourceCache::new();
+        let material_layout = MaterialBinding::create_layout(&device);
+        let transform_layout = TransformBinding::create_layout(&device);
+        let lighting_layout = LightingBinding::create_layout(&device);
+        let lighting = SceneLighting::default();
+        let lighting_binding = LightingBinding::new(&device, &lighting_layout, lighting);
+        lighting_binding.update(&queue, lighting, [0.0, 0.0, 5.0]);
+        let pipeline = create_mesh_pipeline(
+            &device,
+            &create_mesh_shader(&device),
+            wgpu::TextureFormat::Rgba8Unorm,
+            &transform_layout,
+            &lighting_layout,
+            &material_layout,
+        );
+        let mesh = Arc::new(Mesh::new(&device, &QUAD_VERTICES, &QUAD_INDICES).unwrap());
+        let texture = cache.white_texture(&device, &queue);
+        let sampler = Arc::new(TextureSampler::new(
+            &device,
+            wgpu::AddressMode::ClampToEdge,
+            wgpu::AddressMode::ClampToEdge,
+        ));
+        let material = Arc::new(MaterialBinding::new(
+            &device,
+            &material_layout,
+            Material::UNLIT,
+            &texture,
+            &sampler,
+        ));
+        let objects: Vec<_> = [
+            Vec3::new(0.0, 0.0, 0.5),
+            Vec3::new(0.9, 0.0, 0.5),
+            Vec3::new(10.0, 0.0, 0.5),
+            Vec3::new(0.0, 0.0, -0.5),
+        ]
+        .into_iter()
+        .map(|translation| {
+            RenderObject::new(
+                &device,
+                &transform_layout,
+                Transform {
+                    translation,
+                    ..Default::default()
+                },
+                Arc::clone(&mesh),
+                Arc::clone(&material),
+            )
+        })
+        .collect();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/models/demo_composite.glb");
+        let model = Arc::new(
+            gltf_import::load(&device, &queue, &material_layout, &mut cache, &path).unwrap(),
+        );
+        let root =
+            Mat4::from_translation(Vec3::new(100.0, 0.0, 0.5)) * Mat4::from_scale(Vec3::splat(0.1));
+        let mut model_instance =
+            ModelInstance::new(&device, &transform_layout, model, root).unwrap();
+        let original = model_instance.world_aabb().unwrap();
+        let frustum = Frustum::from_view_projection(Mat4::IDENTITY).unwrap();
+        assert_eq!(
+            frustum.classify_aabb(original.min, original.max),
+            Visibility::Outside
+        );
+        assert!(
+            model_instance
+                .set_root(Mat4::from_scale(Vec3::ZERO))
+                .is_err()
+        );
+        assert_eq!(model_instance.world_aabb(), Some(original));
+        let mut instances = BTreeMap::new();
+        instances.insert(ModelInstanceId(0), model_instance);
+        // Compare both the original offscreen pose and the new visible pose.
+        for pose in [
+            root,
+            Mat4::from_translation(Vec3::new(0.0, 0.0, 0.5)) * Mat4::from_scale(Vec3::splat(0.1)),
+        ] {
+            let instance = instances.get_mut(&ModelInstanceId(0)).unwrap();
+            instance.set_root(pose).unwrap();
+            let expected = instance
+                .objects()
+                .iter()
+                .map(|object| object.world_bounds().unwrap().aabb)
+                .reduce(|a, b| a.union(b));
+            assert_eq!(instance.world_aabb(), expected);
+            let mut off = VisibilityStats::default();
+            let mut flat = VisibilityStats::default();
+            let mut hier = VisibilityStats::default();
+            let all = select_render_objects(&objects, &instances, false, None, &mut off);
+            let individual =
+                select_render_objects(&objects, &instances, false, Some(&frustum), &mut flat);
+            let hierarchical =
+                select_render_objects(&objects, &instances, true, Some(&frustum), &mut hier);
+            assert_eq!(off.candidates, 7);
+            assert_eq!(flat.primitive_tests, 7);
+            assert_eq!(hier.aggregate_tests, 1);
+            assert_eq!(all.len(), 7);
+            assert!(individual.len() < all.len());
+            assert_eq!(individual.len(), hierarchical.len());
+            assert!(
+                individual
+                    .iter()
+                    .zip(&hierarchical)
+                    .all(|(a, b)| std::ptr::eq(*a, *b))
+            );
+            assert!(hier.primitive_tests < flat.primitive_tests);
+            let reference =
+                render_selected_pixels(&device, &queue, &pipeline, &lighting_binding, &all).await;
+            assert!(
+                reference
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|pixel| *pixel != [255, 0, 255, 255])
+            );
+            assert_eq!(
+                reference,
+                render_selected_pixels(&device, &queue, &pipeline, &lighting_binding, &individual)
+                    .await
+            );
+            assert_eq!(
+                reference,
+                render_selected_pixels(
+                    &device,
+                    &queue,
+                    &pipeline,
+                    &lighting_binding,
+                    &hierarchical
+                )
+                .await
+            );
+        }
+        assert!(scope.pop().await.is_none());
+    });
+}

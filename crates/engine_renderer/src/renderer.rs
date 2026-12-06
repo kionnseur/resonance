@@ -1,6 +1,7 @@
 use crate::camera::Camera;
 use crate::demo_scene::create_demo_scene;
 use crate::depth::DepthBuffer;
+use crate::frustum::{Frustum, Visibility};
 use crate::lighting::{AmbientLight, DirectionalLight, LightingBinding, SceneLighting};
 use crate::material::MaterialBinding;
 use crate::model::{Model, ModelId, ModelInstance, ModelInstanceId, ModelNode};
@@ -15,8 +16,8 @@ use glam::{Mat4, Quat, Vec3};
 use std::{collections::BTreeMap, path::Path, time::Instant};
 
 use crate::RenderOutcome;
-use crate::RenderStats;
 use crate::surface::{ResizeAction, resize_action};
+use crate::{RenderStats, VisibilityStats};
 use std::sync::Arc;
 use wgpu::CurrentSurfaceTexture;
 
@@ -65,6 +66,8 @@ pub struct Renderer {
 
     config: SurfaceConfiguration,
     surface_ready: bool,
+    frustum_culling_enabled: bool,
+    hierarchical_culling_enabled: bool,
     stats: RenderStats,
     resource_cache: ResourceCache,
 }
@@ -205,6 +208,8 @@ impl Renderer {
             next_instance_id: 0,
             config,
             surface_ready,
+            frustum_culling_enabled: true,
+            hierarchical_culling_enabled: true,
             stats: RenderStats::default(),
             depth_buffer,
             resource_cache,
@@ -323,10 +328,61 @@ impl Renderer {
             })
     }
 
+    /// Number of model instances with complete world AABBs, and total instances.
+    /// Empty instances or instances with unavailable primitive bounds are excluded
+    /// from the valid count.
+    pub fn model_bounds_counts(&self) -> (usize, usize) {
+        let valid = self
+            .instances
+            .values()
+            .filter(|instance| instance.world_aabb().is_some())
+            .count();
+        (valid, self.instances.len())
+    }
+
     fn render_objects(&self) -> impl Iterator<Item = &RenderObject> {
         self.objects
             .iter()
             .chain(self.instances.values().flat_map(ModelInstance::objects))
+    }
+
+    /// Enable or disable camera frustum culling for subsequent frames.
+    /// This does not change the lifetime of scene objects or their resources.
+    pub fn set_frustum_culling_enabled(&mut self, enabled: bool) {
+        self.frustum_culling_enabled = enabled;
+    }
+
+    /// Whether camera frustum culling is enabled.
+    #[must_use]
+    pub fn frustum_culling_enabled(&self) -> bool {
+        self.frustum_culling_enabled
+    }
+
+    /// Enable aggregate model tests when frustum culling is active.
+    /// Disabling this option retains per-primitive culling for comparisons.
+    pub fn set_hierarchical_culling_enabled(&mut self, enabled: bool) {
+        self.hierarchical_culling_enabled = enabled;
+    }
+
+    /// Whether aggregate model tests are enabled.
+    #[must_use]
+    pub fn hierarchical_culling_enabled(&self) -> bool {
+        self.hierarchical_culling_enabled
+    }
+
+    /// Keep candidates unless a valid frustum proves their bounds outside.
+    fn visible_render_objects(
+        &self,
+        frustum: Option<&Frustum>,
+        stats: &mut VisibilityStats,
+    ) -> Vec<&RenderObject> {
+        select_render_objects(
+            &self.objects,
+            &self.instances,
+            self.hierarchical_culling_enabled,
+            frustum,
+            stats,
+        )
     }
 
     pub fn surface(&self) -> &Surface<'static> {
@@ -620,20 +676,34 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Main Command Encoder"),
             });
-        // 2. Compute the shared camera matrix.
+        // 4. Compute the shared camera matrix.
         let view_projection = self
             .camera
             .view_projection_matrix(self.config.width, self.config.height);
 
-        // 3. Upload shared lighting and camera data.
+        // 5. Build one render list for both uniform uploads and draw calls.
+        // A disabled or unavailable frustum keeps every candidate.
+        let selection_start = Instant::now();
+        let mut visibility = VisibilityStats::default();
+        let frustum = if self.frustum_culling_enabled {
+            Frustum::from_view_projection(view_projection)
+        } else {
+            None
+        };
+        let visible_objects = self.visible_render_objects(frustum.as_ref(), &mut visibility);
+        visibility.selected = visible_objects.len() as u64;
+        visibility.selection_time = selection_start.elapsed();
+
+        // 6. Upload shared lighting and camera data.
         self.lighting_binding.update(
             &self.queue,
             self.scene_lighting,
             self.camera.position().to_array(),
         );
-        // 4. Upload each object's transformation.
-        for object in self.render_objects() {
+        // 7. Upload transformations only for selected objects.
+        for &object in &visible_objects {
             object.update_uniform(&self.queue, view_projection);
+            visibility.uniform_uploads += 1;
         }
         {
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -678,27 +748,32 @@ impl Renderer {
 
             render_pass.set_bind_group(1, self.lighting_binding.bind_group(), &[]);
 
-            for object in self.render_objects() {
+            for &object in &visible_objects {
                 let mesh = object.mesh();
                 render_pass.set_bind_group(0, object.bind_group(), &[]);
 
                 render_pass.set_bind_group(2, object.material_bind_group(), &[]);
 
                 mesh.draw(&mut render_pass);
+                visibility.draw_calls += 1;
             }
         }
 
-        // 5. Submit the recorded commands.
+        // Release scene references before any surface reconfiguration.
+        drop(visible_objects);
+
+        // 8. Submit the recorded commands.
 
         self.queue.submit([encoder.finish()]);
 
         drop(view);
 
-        // 6. Present the rendered frame.
+        // 9. Present the rendered frame.
 
         self.queue.present(frame);
+        self.stats.record_visibility(visibility);
 
-        // 7. Handle a suboptimal surface.
+        // 10. Handle a suboptimal surface.
 
         if suboptimal {
             self.reconfigure_surface();
@@ -730,4 +805,68 @@ impl Renderer {
     pub fn reset_camera(&mut self) {
         self.camera = Camera::new();
     }
+}
+
+/// Select borrowed scene objects without requiring a window or surface.
+pub(crate) fn select_render_objects<'a>(
+    objects: &'a [RenderObject],
+    instances: &'a BTreeMap<ModelInstanceId, ModelInstance>,
+    hierarchical: bool,
+    frustum: Option<&Frustum>,
+    stats: &mut VisibilityStats,
+) -> Vec<&'a RenderObject> {
+    let all_objects = || {
+        objects
+            .iter()
+            .chain(instances.values().flat_map(ModelInstance::objects))
+    };
+    // Count candidates without walking the leaves of rejected models.
+    stats.candidates = objects.len() as u64
+        + instances
+            .values()
+            .map(|instance| instance.objects().len() as u64)
+            .sum::<u64>();
+    let Some(frustum) = frustum else {
+        return all_objects().collect();
+    };
+    let mut primitive_tests = 0;
+    let mut visible = |object: &&RenderObject| {
+        object.world_bounds().is_none_or(|bounds| {
+            primitive_tests += 1;
+            frustum.classify_aabb(bounds.aabb.min, bounds.aabb.max) != Visibility::Outside
+        })
+    };
+    let selected = if !hierarchical {
+        all_objects().filter(&mut visible).collect()
+    } else {
+        let mut selected: Vec<_> = objects.iter().filter(&mut visible).collect();
+        for instance in instances.values() {
+            let objects = instance.objects();
+            let classification = if objects.len() > 1 {
+                instance
+                    .world_aabb()
+                    .map_or(Visibility::Intersecting, |bounds| {
+                        stats.aggregate_tests += 1;
+                        frustum.classify_aabb(bounds.min, bounds.max)
+                    })
+            } else {
+                Visibility::Intersecting
+            };
+            match classification {
+                Visibility::Outside => {
+                    stats.aggregate_rejected += objects.len() as u64;
+                }
+                Visibility::Inside => {
+                    stats.aggregate_accepted += objects.len() as u64;
+                    selected.extend(objects);
+                }
+                Visibility::Intersecting => {
+                    selected.extend(objects.iter().filter(&mut visible));
+                }
+            }
+        }
+        selected
+    };
+    stats.primitive_tests = primitive_tests;
+    selected
 }

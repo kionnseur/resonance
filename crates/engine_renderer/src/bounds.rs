@@ -10,6 +10,14 @@ pub(crate) struct Aabb {
 }
 
 impl Aabb {
+    /// Smallest axis-aligned box containing both input boxes.
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            min: std::array::from_fn(|axis| self.min[axis].min(other.min[axis])),
+            max: std::array::from_fn(|axis| self.max[axis].max(other.max[axis])),
+        }
+    }
+
     fn center(self) -> [f64; 3] {
         std::array::from_fn(|axis| (self.min[axis] + self.max[axis]) * 0.5)
     }

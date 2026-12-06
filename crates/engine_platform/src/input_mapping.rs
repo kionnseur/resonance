@@ -9,7 +9,8 @@ pub fn map_key(code: KeyCode) -> Option<Key> {
         KeyCode::KeyA => Key::A,
         KeyCode::KeyS => Key::S,
         KeyCode::KeyD => Key::D,
-
+        KeyCode::KeyC => Key::C,
+        KeyCode::KeyV => Key::V,
         KeyCode::KeyE => Key::E,
         KeyCode::KeyF => Key::F,
         KeyCode::KeyP => Key::P,

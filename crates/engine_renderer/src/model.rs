@@ -3,7 +3,8 @@ use std::sync::Arc;
 use glam::{Mat3, Mat4};
 
 use crate::{
-    error::RendererError, material::MaterialBinding, mesh::Mesh, render_object::RenderObject,
+    bounds::Aabb, error::RendererError, material::MaterialBinding, mesh::Mesh,
+    render_object::RenderObject,
 };
 
 /// Renderer-local model resource identifier.
@@ -51,6 +52,7 @@ pub(crate) struct ModelInstance {
     root: Mat4,
     locals: Vec<Mat4>,
     objects: Vec<RenderObject>,
+    world_aabb: Option<Aabb>,
 }
 
 impl ModelInstance {
@@ -62,7 +64,7 @@ impl ModelInstance {
     ) -> Result<Self, RendererError> {
         let locals: Vec<_> = model.nodes.iter().map(|node| node.local).collect();
         let matrices = Self::primitive_matrices(&model, root, &locals)?;
-        let objects = model
+        let objects: Vec<_> = model
             .primitives
             .iter()
             .zip(matrices)
@@ -76,11 +78,13 @@ impl ModelInstance {
                 )
             })
             .collect();
+        let world_aabb = Self::aggregate_bounds(&objects);
         Ok(Self {
             model,
             root,
             locals,
             objects,
+            world_aabb,
         })
     }
 
@@ -141,9 +145,26 @@ impl ModelInstance {
         Ok(())
     }
 
+    /// Aggregate only complete bounds; missing geometry must never be culled.
+    fn aggregate_bounds(objects: &[RenderObject]) -> Option<Aabb> {
+        let mut objects = objects.iter();
+        let first = objects.next()?.world_bounds()?.aabb;
+        objects.try_fold(first, |aggregate, object| {
+            Some(aggregate.union(object.world_bounds()?.aabb))
+        })
+    }
+
+    pub(crate) fn world_aabb(&self) -> Option<Aabb> {
+        self.world_aabb
+    }
+
     fn apply_matrices(&mut self, matrices: Vec<(Mat4, Mat3)>) {
+        let mut changed = false;
         for (object, affine) in self.objects.iter_mut().zip(matrices) {
-            object.set_affine_matrix(affine);
+            changed |= object.set_affine_matrix(affine);
+        }
+        if changed {
+            self.world_aabb = Self::aggregate_bounds(&self.objects);
         }
     }
 }

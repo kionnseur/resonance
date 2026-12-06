@@ -7,6 +7,8 @@ pub enum Key {
     E,
     F,
     P,
+    C,
+    V,
 
     Space,
     Escape,

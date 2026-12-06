@@ -3,6 +3,7 @@ mod camera;
 mod demo_scene;
 mod depth;
 mod error;
+mod frustum;
 mod geometry;
 mod gltf_import;
 #[cfg(test)]
@@ -29,10 +30,14 @@ mod transform;
 mod uniform;
 
 pub use error::{RendererError, TextureError};
+pub use frustum::{Frustum, Plane, Visibility};
 pub use model::{ModelId, ModelInstanceId, ModelNode};
 pub use outcome::RenderOutcome;
 pub use renderer::Renderer;
-pub use stats::RenderStats;
+pub use stats::{RenderStats, VisibilityStats};
 
 #[cfg(test)]
 mod chapter6_tests;
+
+#[cfg(test)]
+mod chapter8_tests;

@@ -22,6 +22,7 @@ pub struct ResonanceGame {
     local_player: PlayerId,
     demo_scene: Option<engine_core::scene::SceneId>,
 
+    performance_scene: Option<engine_core::scene::SceneId>,
     renderer: Option<Renderer>,
     extraction: crate::render_extraction::RenderExtraction,
     actions: ActionMap<GameAction>,
@@ -49,6 +50,7 @@ impl ResonanceGame {
             simulation,
             local_player,
             demo_scene: Some(demo_scene),
+            performance_scene: None,
             renderer: None,
             extraction: Default::default(),
             actions: default_bindings(),
@@ -103,6 +105,63 @@ impl ResonanceGame {
                     .toggle_demo_satellite(scene)
                     .expect("Failed to toggle demo satellite");
             }
+        }
+    }
+
+    fn update_performance_demo(&mut self, input: &InputState) {
+        if self.input_context != InputContext::Exploration {
+            return;
+        }
+
+        let mut reset_report = false;
+        if input.just_pressed(Key::C) {
+            let result = if let Some(scene) = self.performance_scene {
+                self.simulation.unload_scene(scene).map(|removed| {
+                    self.performance_scene = None;
+                    println!("[Culling demo] Unloaded {removed} entities");
+                })
+            } else {
+                self.simulation.load_performance_scene().map(|scene| {
+                    self.performance_scene = Some(scene);
+                    println!("[Culling demo] Loaded 900 composite instances");
+                })
+            };
+            match result {
+                Ok(()) => reset_report = true,
+                Err(error) => eprintln!("[Culling demo] {error}"),
+            }
+        }
+
+        if let Some(renderer) = self.renderer.as_mut() {
+            if input.just_pressed(Key::V) {
+                let (enabled, hierarchical) = match (
+                    renderer.frustum_culling_enabled(),
+                    renderer.hierarchical_culling_enabled(),
+                ) {
+                    (false, _) => (true, false),
+                    (true, false) => (true, true),
+                    (true, true) => (false, false),
+                };
+                renderer.set_frustum_culling_enabled(enabled);
+                renderer.set_hierarchical_culling_enabled(hierarchical);
+                println!("[Culling demo] Mode: {}", Self::culling_mode(renderer));
+                reset_report = true;
+            }
+            if reset_report {
+                renderer.reset_stats();
+                self.last_render_report = Instant::now();
+            }
+        }
+    }
+
+    fn culling_mode(renderer: &Renderer) -> &'static str {
+        match (
+            renderer.frustum_culling_enabled(),
+            renderer.hierarchical_culling_enabled(),
+        ) {
+            (false, _) => "disabled",
+            (true, false) => "per-primitive",
+            (true, true) => "hierarchical",
         }
     }
 
@@ -269,6 +328,30 @@ impl ResonanceGame {
             stats.failed(),
         );
 
+        if let Some(frame) = stats.last_visibility() {
+            let totals = stats.visibility_totals();
+            let average_selection_ms = stats
+                .average_selection_time()
+                .map_or(0.0, |duration| duration.as_secs_f64() * 1000.0);
+            let ratio = totals.culling_ratio().map_or(0.0, |ratio| ratio * 100.0);
+            println!(
+                "[Visibility: {}] last: {}/{} selected | {} culled | {} draws | {} uploads | {} leaf tests | {} aggregate tests | {} accepted / {} rejected by aggregate | interval: {:.1}% culled, {:.3} ms selection/frame ({} frames)",
+                Self::culling_mode(renderer),
+                frame.selected,
+                frame.candidates,
+                frame.culled(),
+                frame.draw_calls,
+                frame.uniform_uploads,
+                frame.primitive_tests,
+                frame.aggregate_tests,
+                frame.aggregate_accepted,
+                frame.aggregate_rejected,
+                ratio,
+                average_selection_ms,
+                stats.visibility_frames(),
+            );
+        }
+
         let spatial = self.simulation.propagation_stats();
         let (valid, total) = renderer.world_bounds_counts();
         println!(
@@ -289,12 +372,14 @@ impl ResonanceGame {
 impl Application for ResonanceGame {
     fn on_start(&mut self) {
         println!("[Game] Resonance started");
+        println!("[Culling demo] C: load/unload stress scene | V: cycle culling mode");
         println!("[Demo] Enter: load/unload | E: detach/attach | F: spawn/despawn satellite");
     }
 
     fn on_fixed_update(&mut self, dt: Duration, input: &InputState) {
         self.update_input_context(input);
         self.update_demo(input);
+        self.update_performance_demo(input);
 
         let command = self.movement_command(input);
 

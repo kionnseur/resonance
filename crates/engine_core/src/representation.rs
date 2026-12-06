@@ -1,4 +1,4 @@
-//! CPU-only descriptions of visible entities. No renderer handles are stored here.
+//! CPU-only descriptions of renderable entities. No camera visibility or renderer handles.
 use crate::ecs::{Entity, World};
 use crate::spatial::GlobalTransform;
 

@@ -41,6 +41,7 @@ pub fn local_movement_system(
     }
     Ok(())
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

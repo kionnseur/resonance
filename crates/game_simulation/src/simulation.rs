@@ -200,6 +200,11 @@ impl GameSimulation {
         demo::load(&mut self.world, &mut self.scenes)
     }
 
+    /// Load the optional CPU-only culling demonstration.
+    pub fn load_performance_scene(&mut self) -> Result<SceneId, SimulationError> {
+        demo::load_performance(&mut self.world, &mut self.scenes)
+    }
+
     pub fn toggle_demo_attachment(&mut self, scene: SceneId) -> Result<(), SimulationError> {
         demo::toggle_attachment(&mut self.world, &self.scenes, scene)
     }
@@ -232,6 +237,7 @@ impl GameSimulation {
             .map_err(HierarchyError::from)
             .map_err(SimulationError::Hierarchy)?;
         demo::animate(&mut self.world, dt).map_err(SimulationError::Hierarchy)?;
+        demo::animate_performance(&mut self.world, dt).map_err(SimulationError::Hierarchy)?;
         self.propagation_stats = self
             .propagation
             .propagate(&mut self.world)
