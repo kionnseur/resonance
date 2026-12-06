@@ -415,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn mesh_shader_uses_exactly_five_resource_bindings() {
+    fn mesh_shader_uses_exactly_six_resource_bindings() {
         let module = parse_mesh_shader();
 
         let mut actual: Vec<_> = module
@@ -431,6 +431,6 @@ mod tests {
 
         actual.sort_unstable();
 
-        assert_eq!(actual, [(0, 0), (1, 0), (2, 0), (2, 1), (2, 2),],);
+        assert_eq!(actual, [(0, 0), (0, 1), (1, 0), (2, 0), (2, 1), (2, 2)],);
     }
 }

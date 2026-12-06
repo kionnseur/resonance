@@ -74,19 +74,29 @@ impl RenderObject {
         self.mesh.as_ref()
     }
 
+    /// Temporary identities of the shared mesh and material allocations.
+    pub(crate) fn resource_identity(&self) -> (usize, usize) {
+        (
+            Arc::as_ptr(&self.mesh) as usize,
+            Arc::as_ptr(&self.material) as usize,
+        )
+    }
+
     pub(crate) fn world_bounds(&self) -> Option<MeshBounds> {
         self.world_bounds
     }
 
+    /// Return the effective model and normal matrices without decomposing affine data.
+    pub(crate) fn render_matrices(&self) -> (Mat4, Mat4) {
+        let (model, normal) = self
+            .affine
+            .unwrap_or_else(|| (self.transform.matrix(), self.transform.normal_matrix()));
+        (model, Mat4::from_mat3(normal))
+    }
+
     pub(crate) fn update_uniform(&self, queue: &wgpu::Queue, view_projection: Mat4) {
-        let model = self.model_matrix();
-
+        let (model, normal_matrix) = self.render_matrices();
         let mvp = view_projection * model;
-
-        let normal_matrix = Mat4::from_mat3(
-            self.affine
-                .map_or_else(|| self.transform.normal_matrix(), |(_, normal)| normal),
-        );
 
         self.transform_binding
             .update(queue, mvp, normal_matrix, model);

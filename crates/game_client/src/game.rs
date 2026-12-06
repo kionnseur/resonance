@@ -147,6 +147,12 @@ impl ResonanceGame {
                 println!("[Culling demo] Mode: {}", Self::culling_mode(renderer));
                 reset_report = true;
             }
+            if input.just_pressed(Key::B) {
+                let enabled = !renderer.instancing_enabled();
+                renderer.set_instancing_enabled(enabled);
+                println!("[Batching demo] Requested instancing: {enabled}");
+                reset_report = true;
+            }
             if reset_report {
                 renderer.reset_stats();
                 self.last_render_report = Instant::now();
@@ -352,6 +358,36 @@ impl ResonanceGame {
             );
         }
 
+        if let Some(frame) = stats.last_submission() {
+            let totals = stats.submission_totals();
+            let frames = totals.frames as f64;
+            println!(
+                "[Submission: {:?}] requested instancing: {} | last: {} batches | {} draws | {} writes | {} bytes ({} instance bytes) | capacity {} instances | interval: {} allocations, {} instanced / {} fallback / {} total frames",
+                frame.path,
+                renderer.instancing_enabled(),
+                frame.batches,
+                frame.draw_calls,
+                frame.gpu_writes,
+                frame.uploaded_bytes,
+                frame.instance_upload_bytes,
+                frame.instance_capacity,
+                totals.buffer_allocations,
+                totals.instanced_frames,
+                totals.fallback_frames,
+                totals.frames,
+            );
+            println!(
+                "[Submission averages] {:.2} batches | {:.2} draws | {:.2} writes | {:.1} bytes | {:.3} ms batch build | {:.3} ms uploads | {:.3} ms recording per presented frame (CPU)",
+                totals.batches as f64 / frames,
+                totals.draw_calls as f64 / frames,
+                totals.gpu_writes as f64 / frames,
+                totals.uploaded_bytes as f64 / frames,
+                totals.batch_build_time.as_secs_f64() * 1000.0 / frames,
+                totals.upload_time.as_secs_f64() * 1000.0 / frames,
+                totals.recording_time.as_secs_f64() * 1000.0 / frames,
+            );
+        }
+
         let spatial = self.simulation.propagation_stats();
         let (valid, total) = renderer.world_bounds_counts();
         println!(
@@ -373,6 +409,7 @@ impl Application for ResonanceGame {
     fn on_start(&mut self) {
         println!("[Game] Resonance started");
         println!("[Culling demo] C: load/unload stress scene | V: cycle culling mode");
+        println!("[Batching demo] B: toggle reference/instanced rendering");
         println!("[Demo] Enter: load/unload | E: detach/attach | F: spawn/despawn satellite");
     }
 

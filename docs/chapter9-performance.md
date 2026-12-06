@@ -1,0 +1,9 @@
+# Chapter 9.H — Submission measurements
+
+Run `cargo run --release -p game_client`. In exploration mode, use C to load the 900-instance stress scene, V to cycle culling, B to toggle requested instancing, and Tab to reset the camera. Enter toggles the separate demo scene.
+
+Compare all six combinations of culling (disabled, per-primitive, hierarchical) and requested instancing (off/on). Keep resolution, camera, scene and build profile fixed. Allow one reporting interval for warm-up, then collect several five-second reports per mode. C, V and B reset the reporting interval but do not reset GPU capacity. The scene includes moving entities, so this is a live comparison rather than a deterministic replay. Repeat configurations in alternating order.
+
+Visibility reports describe candidate selection; submission reports describe actual rendering. Empty, Reference, Instanced and Fallback are distinct effective paths. Batch count is the number of submitted instanced batches, zero in the reference path. Writes and bytes count frame-local queue.write_buffer calls/payloads for lighting, transforms, camera and instance data, excluding resource creation and explicit preview uploads. Capacity is a current gauge, not a sum; allocations count initial allocation and growth during rendering. CPU upload time includes preparation inside the update calls and any buffer growth; recording time covers the render pass, not queue submission or GPU execution. Submitted FPS is not GPU timing or display refresh rate.
+
+For N > 0 selected primitives and B compatible batches, expected reference counts are N draws, N+1 writes and 192*N+64 bytes. Expected instanced counts are B draws, 3 writes and 128*N+128 bytes. An empty frame still updates lighting (one write, 64 bytes). These are theoretical payload counts, not measured performance. Fallback uses the reference path. No new GPU timestamp queries are introduced.

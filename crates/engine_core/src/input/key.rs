@@ -9,6 +9,7 @@ pub enum Key {
     P,
     C,
     V,
+    B,
 
     Space,
     Escape,

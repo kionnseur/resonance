@@ -2,6 +2,8 @@ use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 use wgpu::util::DeviceExt;
 
+use crate::instance_data::InstanceData;
+
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub(crate) struct TransformUniform {
@@ -12,10 +14,11 @@ pub(crate) struct TransformUniform {
 
 impl TransformUniform {
     pub(crate) fn new(matrix: Mat4, normal_matrix: Mat4, model: Mat4) -> Self {
+        let instance = InstanceData::new(model, normal_matrix);
         Self {
             transform: matrix.to_cols_array_2d(),
-            normal_matrix: normal_matrix.to_cols_array_2d(),
-            model: model.to_cols_array_2d(),
+            normal_matrix: instance.normal_matrix,
+            model: instance.model,
         }
     }
 }
@@ -88,6 +91,75 @@ impl TransformBinding {
         let uniform = TransformUniform::new(matrix, normal_matrix, model);
 
         queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&uniform));
+    }
+}
+
+/// Shared view-projection matrix for the instanced vertex shader.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub(crate) struct CameraUniform {
+    pub view_projection: [[f32; 4]; 4],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<CameraUniform>() == 64);
+    assert!(std::mem::align_of::<CameraUniform>() == 16);
+};
+
+impl CameraUniform {
+    pub(crate) fn create_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Instanced Camera Layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Self>() as u64),
+                },
+                count: None,
+            }],
+        })
+    }
+}
+
+/// Persistent camera uniform shared by all instanced draws in a frame.
+pub(crate) struct CameraBinding {
+    buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
+impl CameraBinding {
+    pub(crate) fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Self {
+        let uniform = CameraUniform {
+            view_projection: Mat4::IDENTITY.to_cols_array_2d(),
+        };
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Instanced Camera Uniform Buffer"),
+            contents: bytemuck::bytes_of(&uniform),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Instanced Camera Bind Group"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 1,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        Self { buffer, bind_group }
+    }
+
+    pub(crate) fn update(&self, queue: &wgpu::Queue, view_projection: Mat4) {
+        let uniform = CameraUniform {
+            view_projection: view_projection.to_cols_array_2d(),
+        };
+        queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&uniform));
+    }
+
+    pub(crate) fn bind_group(&self) -> &wgpu::BindGroup {
+        &self.bind_group
     }
 }
 

@@ -101,9 +101,18 @@ impl Mesh {
     }
 
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.draw_instanced(pass, 0..1);
+    }
+
+    /// Draw a range from the instance stream already bound by the caller.
+    pub(crate) fn draw_instanced(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        instances: std::ops::Range<u32>,
+    ) {
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_index_buffer(self.index_buffer.slice(..), self.index_format);
-        pass.draw_indexed(0..self.index_count(), 0, 0..1);
+        pass.draw_indexed(0..self.index_count(), 0, instances);
     }
 }
 

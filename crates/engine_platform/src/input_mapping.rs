@@ -11,6 +11,7 @@ pub fn map_key(code: KeyCode) -> Option<Key> {
         KeyCode::KeyD => Key::D,
         KeyCode::KeyC => Key::C,
         KeyCode::KeyV => Key::V,
+        KeyCode::KeyB => Key::B,
         KeyCode::KeyE => Key::E,
         KeyCode::KeyF => Key::F,
         KeyCode::KeyP => Key::P,

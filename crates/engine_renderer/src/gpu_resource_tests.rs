@@ -553,6 +553,7 @@ async fn render_selected_pixels(
     pipeline: &wgpu::RenderPipeline,
     lighting_binding: &crate::lighting::LightingBinding,
     selected: &[&crate::render_object::RenderObject],
+    camera: Option<&crate::uniform::CameraBinding>,
 ) -> Vec<u8> {
     use crate::depth::DepthBuffer;
     const WIDTH: u32 = 64;
@@ -560,8 +561,19 @@ async fn render_selected_pixels(
     const BYTES_PER_ROW: u32 = WIDTH * 4;
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    for object in selected {
-        object.update_uniform(queue, glam::Mat4::IDENTITY);
+    let mut batches = crate::render_batch::RenderBatchBuilder::default();
+    let mut instances = crate::instance_buffer::InstanceBuffer::default();
+    if let Some(camera) = camera {
+        assert!(batches.rebuild(selected));
+        assert_eq!(
+            instances.upload(device, queue, batches.instances()),
+            Some(selected.len() as u64 * 128)
+        );
+        camera.update(queue, glam::Mat4::IDENTITY);
+    } else {
+        for object in selected {
+            object.update_uniform(queue, glam::Mat4::IDENTITY);
+        }
     }
     let extent = wgpu::Extent3d {
         width: WIDTH,
@@ -647,10 +659,24 @@ async fn render_selected_pixels(
         pass.set_pipeline(pipeline);
 
         pass.set_bind_group(1, lighting_binding.bind_group(), &[]);
-        for object in selected {
-            pass.set_bind_group(0, object.bind_group(), &[]);
-            pass.set_bind_group(2, object.material_bind_group(), &[]);
-            object.mesh().draw(&mut pass);
+        if let Some(camera) = camera {
+            pass.set_bind_group(0, camera.bind_group(), &[]);
+            if let Some(buffer) = instances.buffer() {
+                pass.set_vertex_buffer(1, buffer.slice(..));
+                for batch in batches.batches() {
+                    let object = selected[batch.representative];
+                    pass.set_bind_group(2, object.material_bind_group(), &[]);
+                    object
+                        .mesh()
+                        .draw_instanced(&mut pass, batch.instances.clone());
+                }
+            }
+        } else {
+            for object in selected {
+                pass.set_bind_group(0, object.bind_group(), &[]);
+                pass.set_bind_group(2, object.material_bind_group(), &[]);
+                object.mesh().draw(&mut pass);
+            }
         }
     }
 
@@ -835,7 +861,8 @@ fn culling_modes_preserve_offscreen_pixels_and_dynamic_bounds() {
             );
             assert!(hier.primitive_tests < flat.primitive_tests);
             let reference =
-                render_selected_pixels(&device, &queue, &pipeline, &lighting_binding, &all).await;
+                render_selected_pixels(&device, &queue, &pipeline, &lighting_binding, &all, None)
+                    .await;
             assert!(
                 reference
                     .as_chunks::<4>()
@@ -845,8 +872,15 @@ fn culling_modes_preserve_offscreen_pixels_and_dynamic_bounds() {
             );
             assert_eq!(
                 reference,
-                render_selected_pixels(&device, &queue, &pipeline, &lighting_binding, &individual)
-                    .await
+                render_selected_pixels(
+                    &device,
+                    &queue,
+                    &pipeline,
+                    &lighting_binding,
+                    &individual,
+                    None
+                )
+                .await
             );
             assert_eq!(
                 reference,
@@ -855,11 +889,173 @@ fn culling_modes_preserve_offscreen_pixels_and_dynamic_bounds() {
                     &queue,
                     &pipeline,
                     &lighting_binding,
-                    &hierarchical
+                    &hierarchical,
+                    None,
                 )
                 .await
             );
         }
+        assert!(scope.pop().await.is_none());
+    });
+}
+
+#[test]
+#[ignore = "Requires a compatible GPU adapter"]
+fn instanced_batches_preserve_resources_and_offscreen_pixels() {
+    use crate::{
+        geometry::{QUAD_INDICES, QUAD_VERTICES},
+        instance_buffer::InstanceBuffer,
+        lighting::{LightingBinding, SceneLighting},
+        mesh::Mesh,
+        model::checked_normal_matrix,
+        pipeline::{create_instanced_pipeline, create_mesh_pipeline},
+        render_batch::RenderBatchBuilder,
+        render_object::RenderObject,
+        sampler::TextureSampler,
+        shader::create_mesh_shader,
+        uniform::{CameraBinding, CameraUniform, TransformBinding},
+    };
+    use glam::Mat4;
+
+    pollster::block_on(async {
+        let (device, queue) = create_test_device().await;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let transform_layout = TransformBinding::create_layout(&device);
+        let camera_layout = CameraUniform::create_layout(&device);
+        let material_layout = MaterialBinding::create_layout(&device);
+        let lighting_layout = LightingBinding::create_layout(&device);
+        let lighting = SceneLighting::default();
+        let light = LightingBinding::new(&device, &lighting_layout, lighting);
+        light.update(&queue, lighting, [0.0, 0.0, 5.0]);
+        let camera = CameraBinding::new(&device, &camera_layout);
+        let shader = create_mesh_shader(&device);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let reference = create_mesh_pipeline(
+            &device,
+            &shader,
+            format,
+            &transform_layout,
+            &lighting_layout,
+            &material_layout,
+        );
+        let instanced = create_instanced_pipeline(
+            &device,
+            &shader,
+            format,
+            &camera_layout,
+            &lighting_layout,
+            &material_layout,
+        );
+        let mesh = Arc::new(Mesh::new(&device, &QUAD_VERTICES, &QUAD_INDICES).unwrap());
+        let other_mesh = Arc::new(Mesh::new(&device, &QUAD_VERTICES, &QUAD_INDICES).unwrap());
+        let texture = Arc::new(GpuTexture::white(&device, &queue));
+        let sampler = Arc::new(TextureSampler::new(
+            &device,
+            wgpu::AddressMode::ClampToEdge,
+            wgpu::AddressMode::ClampToEdge,
+        ));
+        let a = Arc::new(MaterialBinding::new(
+            &device,
+            &material_layout,
+            Material::TOON,
+            &texture,
+            &sampler,
+        ));
+        let b = Arc::new(MaterialBinding::new(
+            &device,
+            &material_layout,
+            Material::MATTE,
+            &texture,
+            &sampler,
+        ));
+        let objects: Vec<_> = [
+            (-0.5, 0.5, &mesh, &a),
+            (0.5, 0.5, &mesh, &b),
+            (-0.5, -0.5, &mesh, &a),
+            (0.5, -0.5, &other_mesh, &a),
+        ]
+        .into_iter()
+        .map(|(x, y, mesh, material)| {
+            let model = Mat4::from_cols_array_2d(&[
+                [0.5, 0.0, 0.125, 0.0],
+                [0.125, 0.5, 0.0, 0.0],
+                [0.25, 0.0, 1.0, 0.0],
+                [x, y, 0.5, 1.0],
+            ]);
+            RenderObject::with_affine_matrix(
+                &device,
+                &transform_layout,
+                Arc::clone(mesh),
+                Arc::clone(material),
+                (model, checked_normal_matrix(model).unwrap()),
+            )
+        })
+        .collect();
+        let selected: Vec<_> = objects.iter().collect();
+        let counts = (Arc::strong_count(&mesh), Arc::strong_count(&a));
+        let mut builder = RenderBatchBuilder::default();
+        assert!(builder.rebuild(&selected));
+        let ranges: Vec<_> = builder
+            .batches()
+            .iter()
+            .map(|b| (b.representative, b.instances.clone()))
+            .collect();
+        assert_eq!(ranges, [(0, 0..2), (1, 2..3), (3, 3..4)]);
+        for (data, index) in builder.instances().iter().zip([0, 2, 1, 3]) {
+            let (model, normal) = objects[index].render_matrices();
+            assert_eq!(data.model, model.to_cols_array_2d());
+            assert_eq!(data.normal_matrix, normal.to_cols_array_2d());
+        }
+        assert_eq!(counts, (Arc::strong_count(&mesh), Arc::strong_count(&a)));
+        let mut buffer = InstanceBuffer::default();
+        assert_eq!(buffer.upload(&device, &queue, &[]), Some(0));
+        assert!(buffer.buffer().is_none());
+        assert_eq!(
+            buffer.upload(&device, &queue, &builder.instances()[..1]),
+            Some(128)
+        );
+        assert_eq!(buffer.capacity(), 1);
+        assert_eq!(
+            buffer.upload(&device, &queue, builder.instances()),
+            Some(512)
+        );
+        assert_eq!(buffer.capacity(), 4);
+        let previous_size = buffer.buffer().unwrap().size();
+        assert_eq!(
+            buffer.upload(&device, &queue, &builder.instances()[..2]),
+            Some(256)
+        );
+        assert_eq!(buffer.capacity(), 4);
+        assert_eq!(buffer.buffer().unwrap().size(), previous_size);
+        assert_eq!(buffer.upload(&device, &queue, &[]), Some(0));
+        assert_eq!(buffer.capacity(), 4);
+        let expected =
+            render_selected_pixels(&device, &queue, &reference, &light, &selected, None).await;
+        let actual = render_selected_pixels(
+            &device,
+            &queue,
+            &instanced,
+            &light,
+            &selected,
+            Some(&camera),
+        )
+        .await;
+        assert_eq!(expected.len(), actual.len());
+        for (x, y) in [(16, 16), (48, 16), (16, 48), (48, 48)] {
+            let offset = (y * 64 + x) * 4;
+            assert_ne!(&expected[offset..offset + 4], &[255, 0, 255, 255]);
+        }
+        for (left, right) in expected.iter().zip(&actual) {
+            assert!(left.abs_diff(*right) <= 1, "Offscreen pixel mismatch");
+        }
+        assert!(builder.rebuild(&[&objects[1], &objects[0]]));
+        assert_eq!(builder.batches().len(), 2);
+        assert_eq!(builder.batches()[0].representative, 0);
+        assert_eq!(builder.instances().len(), 2);
+        assert!(builder.rebuild(&[]));
+        assert!(builder.batches().is_empty());
+        assert!(builder.instances().is_empty());
+        assert_eq!(counts, (Arc::strong_count(&mesh), Arc::strong_count(&a)));
         assert!(scope.pop().await.is_none());
     });
 }

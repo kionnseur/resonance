@@ -2,22 +2,27 @@ use crate::camera::Camera;
 use crate::demo_scene::create_demo_scene;
 use crate::depth::DepthBuffer;
 use crate::frustum::{Frustum, Visibility};
-use crate::lighting::{AmbientLight, DirectionalLight, LightingBinding, SceneLighting};
+use crate::instance_buffer::InstanceBuffer;
+use crate::instance_data::InstanceData;
+use crate::lighting::{
+    AmbientLight, DirectionalLight, LightingBinding, LightingUniform, SceneLighting,
+};
 use crate::material::MaterialBinding;
 use crate::model::{Model, ModelId, ModelInstance, ModelInstanceId, ModelNode};
+use crate::render_batch::RenderBatchBuilder;
 use crate::render_object::RenderObject;
 use crate::resource_cache::ResourceCache;
 use crate::sampler::SamplerConfig;
-use crate::uniform::TransformBinding;
+use crate::uniform::{CameraBinding, CameraUniform, TransformBinding, TransformUniform};
 
-use crate::pipeline::create_mesh_pipeline;
+use crate::pipeline::{create_instanced_pipeline, create_mesh_pipeline};
 use crate::shader::create_mesh_shader;
 use glam::{Mat4, Quat, Vec3};
 use std::{collections::BTreeMap, path::Path, time::Instant};
 
 use crate::RenderOutcome;
 use crate::surface::{ResizeAction, resize_action};
-use crate::{RenderStats, VisibilityStats};
+use crate::{RenderStats, SubmissionPath, SubmissionStats, VisibilityStats};
 use std::sync::Arc;
 use wgpu::CurrentSurfaceTexture;
 
@@ -48,6 +53,10 @@ pub struct Renderer {
 
     mesh_shader: wgpu::ShaderModule,
     mesh_pipeline: wgpu::RenderPipeline,
+    instanced_pipeline: Option<wgpu::RenderPipeline>,
+    camera_layout: Option<wgpu::BindGroupLayout>,
+    camera_binding: Option<CameraBinding>,
+    instancing_enabled: bool,
 
     camera: Camera,
     depth_buffer: DepthBuffer,
@@ -69,6 +78,8 @@ pub struct Renderer {
     frustum_culling_enabled: bool,
     hierarchical_culling_enabled: bool,
     stats: RenderStats,
+    batch_builder: RenderBatchBuilder,
+    instance_buffer: InstanceBuffer,
     resource_cache: ResourceCache,
 }
 
@@ -180,6 +191,23 @@ impl Renderer {
             &material_layout,
         );
 
+        let camera_layout = InstanceData::is_supported(&device.limits())
+            .then(|| CameraUniform::create_layout(&device));
+        let instanced_pipeline = camera_layout.as_ref().map(|layout| {
+            create_instanced_pipeline(
+                &device,
+                &mesh_shader,
+                config.format,
+                layout,
+                &lighting_layout,
+                &material_layout,
+            )
+        });
+
+        let camera_binding = camera_layout
+            .as_ref()
+            .map(|layout| CameraBinding::new(&device, layout));
+
         if surface_ready {
             surface.configure(&device, &config);
         }
@@ -196,6 +224,10 @@ impl Renderer {
             queue,
             mesh_shader,
             mesh_pipeline,
+            instanced_pipeline,
+            camera_layout,
+            camera_binding,
+            instancing_enabled: true,
             transform_layout,
             lighting_layout,
             lighting_binding,
@@ -211,6 +243,8 @@ impl Renderer {
             frustum_culling_enabled: true,
             hierarchical_culling_enabled: true,
             stats: RenderStats::default(),
+            batch_builder: RenderBatchBuilder::default(),
+            instance_buffer: InstanceBuffer::default(),
             depth_buffer,
             resource_cache,
         };
@@ -370,19 +404,57 @@ impl Renderer {
         self.hierarchical_culling_enabled
     }
 
-    /// Keep candidates unless a valid frustum proves their bounds outside.
-    fn visible_render_objects(
-        &self,
-        frustum: Option<&Frustum>,
-        stats: &mut VisibilityStats,
-    ) -> Vec<&RenderObject> {
-        select_render_objects(
+    /// Request instancing when available; otherwise use the reference path.
+    pub fn set_instancing_enabled(&mut self, enabled: bool) {
+        self.instancing_enabled = enabled;
+    }
+
+    /// Return the requested mode, not the effective path of the last frame.
+    pub fn instancing_enabled(&self) -> bool {
+        self.instancing_enabled
+    }
+
+    /// Prepare a CPU-only batch preview using the current camera and culling mode.
+    /// Returns (batch count, instance count), or None if draw ranges overflow.
+    /// Does not submit GPU work or change the recorded frame statistics.
+    pub fn preview_render_batches(&mut self) -> Option<(usize, usize)> {
+        let view_projection = self
+            .camera
+            .view_projection_matrix(self.config.width, self.config.height);
+        let frustum = if self.frustum_culling_enabled {
+            Frustum::from_view_projection(view_projection)
+        } else {
+            None
+        };
+        let mut stats = VisibilityStats::default();
+        let selected = select_render_objects(
             &self.objects,
             &self.instances,
             self.hierarchical_culling_enabled,
-            frustum,
-            stats,
-        )
+            frustum.as_ref(),
+            &mut stats,
+        );
+        if !self.batch_builder.rebuild(&selected) {
+            return None;
+        }
+        Some((
+            self.batch_builder.batches().len(),
+            self.batch_builder.instances().len(),
+        ))
+    }
+
+    /// Prepare and schedule an instance upload without drawing or submitting.
+    /// Returns (batch count, instance count, capacity in instances, uploaded bytes).
+    /// A later queue submission flushes the scheduled write. Frame statistics
+    /// and the reference rendering path are unchanged.
+    pub fn preview_instance_upload(&mut self) -> Option<(usize, usize, u64, u64)> {
+        let (batches, instances) = self.preview_render_batches()?;
+        let bytes = self.instance_buffer.upload(
+            &self.device,
+            &self.queue,
+            self.batch_builder.instances(),
+        )?;
+        Some((batches, instances, self.instance_buffer.capacity(), bytes))
     }
 
     pub fn surface(&self) -> &Surface<'static> {
@@ -460,6 +532,16 @@ impl Renderer {
             .resize(&self.device, self.config.width, self.config.height);
         if let Some(pipeline) = new_pipeline {
             self.mesh_pipeline = pipeline;
+            self.instanced_pipeline = self.camera_layout.as_ref().map(|layout| {
+                create_instanced_pipeline(
+                    &self.device,
+                    &self.mesh_shader,
+                    self.config.format,
+                    layout,
+                    &self.lighting_layout,
+                    &self.material_layout,
+                )
+            });
         }
 
         self.surface_ready = surface_ready;
@@ -496,6 +578,18 @@ impl Renderer {
     }
     pub fn adapter(&self) -> &Adapter {
         &self.adapter
+    }
+
+    /// Whether the device limits support the instanced vertex layout.
+    /// This does not imply that the instanced pipeline has been created.
+    pub fn supports_instancing_layout(&self) -> bool {
+        InstanceData::is_supported(&self.device.limits())
+    }
+
+    /// Whether an instanced pipeline is stored for the current surface format.
+    /// GPU validation is independent of this diagnostic.
+    pub fn has_instanced_pipeline(&self) -> bool {
+        self.instanced_pipeline.is_some()
     }
 
     pub fn device(&self) -> &Device {
@@ -554,6 +648,21 @@ impl Renderer {
         );
 
         println!("Max buffer size: {} bytes", limits.max_buffer_size,);
+        println!("Max vertex attributes: {}", limits.max_vertex_attributes);
+        println!("Max vertex buffers: {}", limits.max_vertex_buffers);
+        println!(
+            "Max vertex buffer stride: {} bytes",
+            limits.max_vertex_buffer_array_stride,
+        );
+        println!(
+            "Instancing vertex layout supported: {}",
+            self.supports_instancing_layout(),
+        );
+
+        println!(
+            "Instanced pipeline present: {}",
+            self.has_instanced_pipeline(),
+        );
 
         println!("Enabled features: {:?}", self.device.features(),);
         println!("Render objects: {}", self.render_objects().count());
@@ -690,21 +799,93 @@ impl Renderer {
         } else {
             None
         };
-        let visible_objects = self.visible_render_objects(frustum.as_ref(), &mut visibility);
+        let visible_objects = select_render_objects(
+            &self.objects,
+            &self.instances,
+            self.hierarchical_culling_enabled,
+            frustum.as_ref(),
+            &mut visibility,
+        );
         visibility.selected = visible_objects.len() as u64;
         visibility.selection_time = selection_start.elapsed();
 
-        // 6. Upload shared lighting and camera data.
+        // 6. Count and time the writes scheduled for this frame only.
+        let mut submission = SubmissionStats::default();
+        let lighting_start = Instant::now();
         self.lighting_binding.update(
             &self.queue,
             self.scene_lighting,
             self.camera.position().to_array(),
         );
-        // 7. Upload transformations only for selected objects.
-        for &object in &visible_objects {
-            object.update_uniform(&self.queue, view_projection);
-            visibility.uniform_uploads += 1;
+        submission.upload_time += lighting_start.elapsed();
+        submission.gpu_writes += 1;
+        submission.uploaded_bytes += std::mem::size_of::<LightingUniform>() as u64;
+
+        // 7. Prepare the instanced path before recording any draws.
+        let previous_capacity = self.instance_buffer.capacity();
+        let mut prepared = false;
+        if self.instancing_enabled
+            && !visible_objects.is_empty()
+            && self.instanced_pipeline.is_some()
+            && self.camera_binding.is_some()
+        {
+            let build_start = Instant::now();
+            let rebuilt = self.batch_builder.rebuild(&visible_objects);
+            submission.batch_build_time = build_start.elapsed();
+            if rebuilt {
+                let upload_start = Instant::now();
+                let uploaded = self.instance_buffer.upload(
+                    &self.device,
+                    &self.queue,
+                    self.batch_builder.instances(),
+                );
+                submission.upload_time += upload_start.elapsed();
+                if let Some(bytes) = uploaded {
+                    submission.instance_upload_bytes = bytes;
+                    submission.uploaded_bytes += bytes;
+                    submission.gpu_writes += u64::from(bytes != 0);
+                    prepared = true;
+                }
+            }
         }
+        submission.instance_capacity = self.instance_buffer.capacity();
+        submission.buffer_allocations = u64::from(submission.instance_capacity > previous_capacity);
+        let instanced = if prepared {
+            self.instanced_pipeline
+                .as_ref()
+                .zip(self.camera_binding.as_ref())
+                .zip(self.instance_buffer.buffer())
+                .map(|((pipeline, camera), buffer)| (pipeline, camera, buffer))
+        } else {
+            None
+        };
+
+        submission.path = if visible_objects.is_empty() {
+            SubmissionPath::Empty
+        } else if instanced.is_some() {
+            SubmissionPath::Instanced
+        } else if self.instancing_enabled {
+            SubmissionPath::Fallback
+        } else {
+            SubmissionPath::Reference
+        };
+        let transform_start = Instant::now();
+        if let Some((_, camera, _)) = instanced {
+            submission.batches = self.batch_builder.batches().len() as u64;
+            submission.uploaded_bytes += std::mem::size_of::<CameraUniform>() as u64;
+            camera.update(&self.queue, view_projection);
+            // One camera uniform write; the instance stream is not a uniform.
+            visibility.uniform_uploads += 1;
+        } else {
+            for &object in &visible_objects {
+                object.update_uniform(&self.queue, view_projection);
+                visibility.uniform_uploads += 1;
+                submission.uploaded_bytes += std::mem::size_of::<TransformUniform>() as u64;
+            }
+        }
+        submission.gpu_writes += visibility.uniform_uploads;
+        submission.upload_time += transform_start.elapsed();
+        let recording_start = Instant::now();
         {
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Main Render Pass"),
@@ -742,22 +923,35 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            // Select the graphics pipeline.
+            if let Some((pipeline, camera, buffer)) = instanced {
+                render_pass.set_pipeline(pipeline);
+                render_pass.set_bind_group(0, camera.bind_group(), &[]);
+                render_pass.set_bind_group(1, self.lighting_binding.bind_group(), &[]);
+                render_pass.set_vertex_buffer(1, buffer.slice(..));
 
-            render_pass.set_pipeline(&self.mesh_pipeline);
+                for batch in self.batch_builder.batches() {
+                    let object = visible_objects[batch.representative];
+                    render_pass.set_bind_group(2, object.material_bind_group(), &[]);
+                    object
+                        .mesh()
+                        .draw_instanced(&mut render_pass, batch.instances.clone());
+                    visibility.draw_calls += 1;
+                }
+            } else {
+                render_pass.set_pipeline(&self.mesh_pipeline);
+                render_pass.set_bind_group(1, self.lighting_binding.bind_group(), &[]);
 
-            render_pass.set_bind_group(1, self.lighting_binding.bind_group(), &[]);
-
-            for &object in &visible_objects {
-                let mesh = object.mesh();
-                render_pass.set_bind_group(0, object.bind_group(), &[]);
-
-                render_pass.set_bind_group(2, object.material_bind_group(), &[]);
-
-                mesh.draw(&mut render_pass);
-                visibility.draw_calls += 1;
+                for &object in &visible_objects {
+                    render_pass.set_bind_group(0, object.bind_group(), &[]);
+                    render_pass.set_bind_group(2, object.material_bind_group(), &[]);
+                    object.mesh().draw(&mut render_pass);
+                    visibility.draw_calls += 1;
+                }
             }
         }
+
+        submission.recording_time = recording_start.elapsed();
+        submission.draw_calls = visibility.draw_calls;
 
         // Release scene references before any surface reconfiguration.
         drop(visible_objects);
@@ -772,6 +966,7 @@ impl Renderer {
 
         self.queue.present(frame);
         self.stats.record_visibility(visibility);
+        self.stats.record_submission(submission);
 
         // 10. Handle a suboptimal surface.
 

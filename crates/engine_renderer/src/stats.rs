@@ -13,6 +13,8 @@ pub struct VisibilityStats {
     pub aggregate_accepted: u64,
     pub aggregate_rejected: u64,
     pub draw_calls: u64,
+    /// Transformation uniform writes (individual transforms or shared camera).
+    /// Excludes shared lighting and instance vertex buffer writes.
     pub uniform_uploads: u64,
     pub selection_time: Duration,
 }
@@ -40,6 +42,68 @@ impl VisibilityStats {
     }
 }
 
+/// Effective submission path for a presented frame.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SubmissionPath {
+    #[default]
+    Empty,
+    Reference,
+    Instanced,
+    Fallback,
+}
+
+/// CPU-side submission measurements. Bytes are write_buffer payloads,
+/// not physical bus traffic or GPU execution timings.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SubmissionStats {
+    pub path: SubmissionPath,
+    pub batches: u64,
+    pub draw_calls: u64,
+    pub gpu_writes: u64,
+    pub uploaded_bytes: u64,
+    pub instance_upload_bytes: u64,
+    pub buffer_allocations: u64,
+    pub instance_capacity: u64,
+    pub batch_build_time: Duration,
+    pub upload_time: Duration,
+    pub recording_time: Duration,
+}
+
+/// Additive counters for a reporting interval; capacity and path are
+/// deliberately excluded because they describe a single frame.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SubmissionTotals {
+    pub frames: u64,
+    pub instanced_frames: u64,
+    pub fallback_frames: u64,
+    pub batches: u64,
+    pub draw_calls: u64,
+    pub gpu_writes: u64,
+    pub uploaded_bytes: u64,
+    pub instance_upload_bytes: u64,
+    pub buffer_allocations: u64,
+    pub batch_build_time: Duration,
+    pub upload_time: Duration,
+    pub recording_time: Duration,
+}
+
+impl SubmissionTotals {
+    fn accumulate(&mut self, frame: SubmissionStats) {
+        self.frames += 1;
+        self.instanced_frames += u64::from(frame.path == SubmissionPath::Instanced);
+        self.fallback_frames += u64::from(frame.path == SubmissionPath::Fallback);
+        self.batches += frame.batches;
+        self.draw_calls += frame.draw_calls;
+        self.gpu_writes += frame.gpu_writes;
+        self.uploaded_bytes += frame.uploaded_bytes;
+        self.instance_upload_bytes += frame.instance_upload_bytes;
+        self.buffer_allocations += frame.buffer_allocations;
+        self.batch_build_time += frame.batch_build_time;
+        self.upload_time += frame.upload_time;
+        self.recording_time += frame.recording_time;
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RenderStats {
     attempts: u64,
@@ -53,9 +117,24 @@ pub struct RenderStats {
     last_visibility: Option<VisibilityStats>,
     visibility_totals: VisibilityStats,
     visibility_frames: u64,
+    last_submission: Option<SubmissionStats>,
+    submission_totals: SubmissionTotals,
 }
 
 impl RenderStats {
+    pub(crate) fn record_submission(&mut self, frame: SubmissionStats) {
+        self.last_submission = Some(frame);
+        self.submission_totals.accumulate(frame);
+    }
+
+    pub fn last_submission(&self) -> Option<SubmissionStats> {
+        self.last_submission
+    }
+
+    pub fn submission_totals(&self) -> SubmissionTotals {
+        self.submission_totals
+    }
+
     pub(crate) fn record_visibility(&mut self, frame: VisibilityStats) {
         self.last_visibility = Some(frame);
         self.visibility_totals.accumulate(frame);

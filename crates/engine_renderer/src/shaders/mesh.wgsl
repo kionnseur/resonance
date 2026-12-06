@@ -11,6 +11,10 @@ struct TransformUniform {
     model: mat4x4<f32>,
 }
 
+struct CameraUniform {
+    view_projection: mat4x4<f32>,
+}
+
 struct LightingUniform {
     ambient_color: vec3<f32>,
     ambient_intensity: f32,
@@ -41,6 +45,9 @@ struct MaterialUniform {
 @group(0) @binding(0)
 var<uniform> uniforms: TransformUniform;
 
+@group(0) @binding(1)
+var<uniform> camera: CameraUniform;
+
 @group(1) @binding(0)
 var<uniform> lighting: LightingUniform;
 
@@ -58,6 +65,17 @@ struct VertexInput {
     @location(1) color: vec3<f32>,
     @location(2) normal: vec3<f32>,
     @location(3) uv: vec2<f32>,
+}
+
+struct InstanceInput {
+    @location(4) model_0: vec4<f32>,
+    @location(5) model_1: vec4<f32>,
+    @location(6) model_2: vec4<f32>,
+    @location(7) model_3: vec4<f32>,
+    @location(8) normal_0: vec4<f32>,
+    @location(9) normal_1: vec4<f32>,
+    @location(10) normal_2: vec4<f32>,
+    @location(11) normal_3: vec4<f32>,
 }
 
 struct VertexOutput {
@@ -92,6 +110,32 @@ fn vs_main(input: VertexInput) -> VertexOutput {
         input.color,
         world_normal,
         world_position,
+        input.uv,
+    );
+}
+
+@vertex
+fn vs_instanced(input: VertexInput, instance: InstanceInput) -> VertexOutput {
+    let model = mat4x4<f32>(
+        instance.model_0,
+        instance.model_1,
+        instance.model_2,
+        instance.model_3,
+    );
+    let normal_matrix = mat4x4<f32>(
+        instance.normal_0,
+        instance.normal_1,
+        instance.normal_2,
+        instance.normal_3,
+    );
+    let world_position = model * vec4<f32>(input.position, 1.0);
+    let world_normal = (normal_matrix * vec4<f32>(input.normal, 0.0)).xyz;
+
+    return VertexOutput(
+        camera.view_projection * world_position,
+        input.color,
+        world_normal,
+        world_position.xyz,
         input.uv,
     );
 }

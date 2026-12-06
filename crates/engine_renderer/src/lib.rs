@@ -9,6 +9,8 @@ mod gltf_import;
 #[cfg(test)]
 mod gpu_resource_tests;
 mod image_data;
+mod instance_buffer;
+mod instance_data;
 mod lighting;
 mod material;
 mod mesh;
@@ -18,6 +20,7 @@ mod model;
 mod outcome;
 mod pipeline;
 mod procedural;
+mod render_batch;
 mod render_object;
 mod renderer;
 mod resource_cache;
@@ -34,10 +37,13 @@ pub use frustum::{Frustum, Plane, Visibility};
 pub use model::{ModelId, ModelInstanceId, ModelNode};
 pub use outcome::RenderOutcome;
 pub use renderer::Renderer;
-pub use stats::{RenderStats, VisibilityStats};
+pub use stats::{RenderStats, SubmissionPath, SubmissionStats, SubmissionTotals, VisibilityStats};
 
 #[cfg(test)]
 mod chapter6_tests;
 
 #[cfg(test)]
 mod chapter8_tests;
+
+#[cfg(test)]
+mod chapter9_tests;

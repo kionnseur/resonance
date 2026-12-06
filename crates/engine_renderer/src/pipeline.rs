@@ -1,5 +1,6 @@
 use crate::depth::DepthBuffer;
 use crate::geometry::Vertex;
+use crate::instance_data::InstanceData;
 use wgpu::{
     ColorTargetState, ColorWrites, Device, Face, FragmentState, FrontFace, MultisampleState,
     PolygonMode, PrimitiveState, PrimitiveTopology, RenderPipeline, RenderPipelineDescriptor,
@@ -14,6 +15,60 @@ pub(crate) fn create_mesh_pipeline(
     lighting_layout: &wgpu::BindGroupLayout,
     material_layout: &wgpu::BindGroupLayout,
 ) -> RenderPipeline {
+    create_pipeline(
+        device,
+        shader,
+        surface_format,
+        transform_layout,
+        lighting_layout,
+        material_layout,
+        false,
+    )
+}
+
+pub(crate) fn create_instanced_pipeline(
+    device: &Device,
+    shader: &ShaderModule,
+    surface_format: TextureFormat,
+    camera_layout: &wgpu::BindGroupLayout,
+    lighting_layout: &wgpu::BindGroupLayout,
+    material_layout: &wgpu::BindGroupLayout,
+) -> RenderPipeline {
+    create_pipeline(
+        device,
+        shader,
+        surface_format,
+        camera_layout,
+        lighting_layout,
+        material_layout,
+        true,
+    )
+}
+
+fn create_pipeline(
+    device: &Device,
+    shader: &ShaderModule,
+    surface_format: TextureFormat,
+    group_zero_layout: &wgpu::BindGroupLayout,
+    lighting_layout: &wgpu::BindGroupLayout,
+    material_layout: &wgpu::BindGroupLayout,
+    instanced: bool,
+) -> RenderPipeline {
+    let reference_buffers = [Some(Vertex::LAYOUT)];
+    let instanced_buffers = [Some(Vertex::LAYOUT), Some(InstanceData::LAYOUT)];
+    let (label, entry_point, buffers) = if instanced {
+        (
+            "Resonance Instanced Pipeline",
+            "vs_instanced",
+            instanced_buffers.as_slice(),
+        )
+    } else {
+        (
+            "Resonance Mesh Pipeline",
+            "vs_main",
+            reference_buffers.as_slice(),
+        )
+    };
     let color_targets = [Some(ColorTargetState {
         format: surface_format,
         blend: None,
@@ -23,7 +78,7 @@ pub(crate) fn create_mesh_pipeline(
         label: Some("Resonance Pipeline Layout"),
 
         bind_group_layouts: &[
-            Some(transform_layout),
+            Some(group_zero_layout),
             Some(lighting_layout),
             Some(material_layout),
         ],
@@ -31,15 +86,15 @@ pub(crate) fn create_mesh_pipeline(
         immediate_size: 0,
     });
     device.create_render_pipeline(&RenderPipelineDescriptor {
-        label: Some("Resonance Mesh Pipeline"),
+        label: Some(label),
 
         layout: Some(&pipeline_layout),
 
         vertex: VertexState {
             module: shader,
-            entry_point: Some("vs_main"),
+            entry_point: Some(entry_point),
             compilation_options: Default::default(),
-            buffers: &[Some(Vertex::LAYOUT)],
+            buffers,
         },
 
         primitive: PrimitiveState {
