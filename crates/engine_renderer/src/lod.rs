@@ -62,6 +62,18 @@ impl LodChain {
         !self.thresholds.is_empty()
     }
 
+    /// Choose from nominal thresholds without consulting or updating any history.
+    /// Half the nominal camera thresholds favors finer shadow silhouettes.
+    pub(crate) fn select_shadow(&self, size_texels: Option<f64>) -> usize {
+        let Some(size) = size_texels.filter(|size| size.is_finite() && *size >= 0.0) else {
+            return 0;
+        };
+        self.thresholds
+            .iter()
+            .take_while(|&&threshold| size < threshold * 0.5)
+            .count()
+    }
+
     pub(crate) fn select(&self, state: &mut LodState, size: Option<f64>) -> usize {
         state.select(&self.thresholds, size)
     }

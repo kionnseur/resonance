@@ -166,6 +166,31 @@ impl LodStats {
     }
 }
 
+/// Measurements for one presented frame, independent of the main pass.
+#[derive(Debug, Default, Clone)]
+pub struct ShadowStats {
+    pub enabled: bool,
+    pub resolution: u32,
+    pub visibility: VisibilityStats,
+    pub lod: LodStats,
+    pub submission: SubmissionStats,
+    pub camera_time: Duration,
+    pub debug_draws: u64,
+    pub debug_time: Duration,
+}
+
+/// Additive measurements for active shadow frames only.
+#[derive(Debug, Default, Clone)]
+pub struct ShadowTotals {
+    pub active_frames: u64,
+    pub visibility: VisibilityStats,
+    pub lod: LodStats,
+    pub submission: SubmissionTotals,
+    pub camera_time: Duration,
+    pub debug_draws: u64,
+    pub debug_time: Duration,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct RenderStats {
     attempts: u64,
@@ -183,9 +208,34 @@ pub struct RenderStats {
     submission_totals: SubmissionTotals,
     last_lod: Option<LodStats>,
     lod_totals: LodStats,
+    last_shadow: Option<ShadowStats>,
+    shadow_totals: ShadowTotals,
 }
 
 impl RenderStats {
+    pub(crate) fn record_shadow(&mut self, mut frame: ShadowStats) {
+        if frame.enabled {
+            frame.lod.frames = 1;
+            let totals = &mut self.shadow_totals;
+            totals.active_frames += 1;
+            totals.visibility.accumulate(frame.visibility);
+            totals.lod.accumulate(&frame.lod);
+            totals.submission.accumulate(frame.submission);
+            totals.camera_time += frame.camera_time;
+            totals.debug_draws += frame.debug_draws;
+            totals.debug_time += frame.debug_time;
+        }
+        self.last_shadow = Some(frame);
+    }
+
+    pub fn last_shadow(&self) -> Option<&ShadowStats> {
+        self.last_shadow.as_ref()
+    }
+
+    pub fn shadow_totals(&self) -> &ShadowTotals {
+        &self.shadow_totals
+    }
+
     pub(crate) fn record_lod(&mut self, mut frame: LodStats) {
         frame.frames = 1;
         self.lod_totals.accumulate(&frame);

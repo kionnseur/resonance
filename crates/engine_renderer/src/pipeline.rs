@@ -14,14 +14,18 @@ pub(crate) fn create_mesh_pipeline(
     transform_layout: &wgpu::BindGroupLayout,
     lighting_layout: &wgpu::BindGroupLayout,
     material_layout: &wgpu::BindGroupLayout,
+    shadow_layout: &wgpu::BindGroupLayout,
 ) -> RenderPipeline {
     create_pipeline(
         device,
         shader,
         surface_format,
-        transform_layout,
-        lighting_layout,
-        material_layout,
+        [
+            transform_layout,
+            lighting_layout,
+            material_layout,
+            shadow_layout,
+        ],
         false,
     )
 }
@@ -33,14 +37,18 @@ pub(crate) fn create_instanced_pipeline(
     camera_layout: &wgpu::BindGroupLayout,
     lighting_layout: &wgpu::BindGroupLayout,
     material_layout: &wgpu::BindGroupLayout,
+    shadow_layout: &wgpu::BindGroupLayout,
 ) -> RenderPipeline {
     create_pipeline(
         device,
         shader,
         surface_format,
-        camera_layout,
-        lighting_layout,
-        material_layout,
+        [
+            camera_layout,
+            lighting_layout,
+            material_layout,
+            shadow_layout,
+        ],
         true,
     )
 }
@@ -49,9 +57,7 @@ fn create_pipeline(
     device: &Device,
     shader: &ShaderModule,
     surface_format: TextureFormat,
-    group_zero_layout: &wgpu::BindGroupLayout,
-    lighting_layout: &wgpu::BindGroupLayout,
-    material_layout: &wgpu::BindGroupLayout,
+    layouts: [&wgpu::BindGroupLayout; 4],
     instanced: bool,
 ) -> RenderPipeline {
     let reference_buffers = [Some(Vertex::LAYOUT)];
@@ -74,14 +80,11 @@ fn create_pipeline(
         blend: None,
         write_mask: ColorWrites::ALL,
     })];
+    let bind_group_layouts = layouts.map(Some);
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("Resonance Pipeline Layout"),
 
-        bind_group_layouts: &[
-            Some(group_zero_layout),
-            Some(lighting_layout),
-            Some(material_layout),
-        ],
+        bind_group_layouts: &bind_group_layouts,
 
         immediate_size: 0,
     });
@@ -191,6 +194,7 @@ mod tests {
         let material_binding =
             MaterialBinding::new(device, &material_layout, material, texture, &sampler);
 
+        let shadows = crate::ShadowBinding::disabled(device, queue).unwrap();
         let pipeline = create_mesh_pipeline(
             device,
             &shader,
@@ -198,6 +202,7 @@ mod tests {
             &transform_layout,
             &lighting_layout,
             &material_layout,
+            shadows.sampling_layout(),
         );
 
         // Identity transformation and frontal camera.
@@ -302,6 +307,7 @@ mod tests {
             });
 
             pass.set_pipeline(&pipeline);
+            pass.set_bind_group(3, shadows.sampling_bind_group(), &[]);
 
             pass.set_bind_group(0, transform_binding.bind_group(), &[]);
 
@@ -445,6 +451,7 @@ mod tests {
                 &sampler,
             );
 
+            let shadows = crate::ShadowBinding::disabled(&device, &queue).unwrap();
             let pipeline = create_mesh_pipeline(
                 &device,
                 &shader,
@@ -452,6 +459,7 @@ mod tests {
                 &transform_layout,
                 &lighting_layout,
                 &material_layout,
+                shadows.sampling_layout(),
             );
 
             let rotation = glam::Mat4::from_rotation_z(0.3);
@@ -556,6 +564,7 @@ mod tests {
                 });
 
                 pass.set_pipeline(&pipeline);
+                pass.set_bind_group(3, shadows.sampling_bind_group(), &[]);
                 pass.set_bind_group(0, transform_binding.bind_group(), &[]);
                 pass.set_bind_group(1, lighting_binding.bind_group(), &[]);
                 pass.set_bind_group(2, material_binding.bind_group(), &[]);
@@ -636,6 +645,7 @@ mod tests {
                 &sampler,
             );
 
+            let shadows = crate::ShadowBinding::disabled(&device, &queue).unwrap();
             let pipeline = create_mesh_pipeline(
                 &device,
                 &shader,
@@ -643,6 +653,7 @@ mod tests {
                 &layout,
                 &lighting_layout,
                 &material_layout,
+                shadows.sampling_layout(),
             );
 
             // Two independent uniform buffers.
@@ -745,6 +756,7 @@ mod tests {
                 });
 
                 pass.set_pipeline(&pipeline);
+                pass.set_bind_group(3, shadows.sampling_bind_group(), &[]);
 
                 // Shared lighting and material.
                 pass.set_bind_group(1, lighting_binding.bind_group(), &[]);

@@ -16,6 +16,7 @@ pub(crate) fn create_mesh_shader(device: &Device) -> ShaderModule {
 mod tests {
     use super::*;
 
+    use crate::ShadowUniform;
     use crate::lighting::LightingUniform;
     use crate::material::MaterialUniform;
     use crate::uniform::TransformUniform;
@@ -415,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn mesh_shader_uses_exactly_six_resource_bindings() {
+    fn mesh_shader_uses_exactly_nine_resource_bindings() {
         let module = parse_mesh_shader();
 
         let mut actual: Vec<_> = module
@@ -431,6 +432,42 @@ mod tests {
 
         actual.sort_unstable();
 
-        assert_eq!(actual, [(0, 0), (0, 1), (1, 0), (2, 0), (2, 1), (2, 2)],);
+        assert_eq!(
+            actual,
+            [
+                (0, 0),
+                (0, 1),
+                (1, 0),
+                (2, 0),
+                (2, 1),
+                (2, 2),
+                (3, 0),
+                (3, 1),
+                (3, 2),
+            ],
+        );
+        let fields = [
+            (
+                "view_projection",
+                offset_of!(ShadowUniform, view_projection),
+            ),
+            ("enabled", offset_of!(ShadowUniform, enabled)),
+            ("receiver_bias", offset_of!(ShadowUniform, receiver_bias)),
+            ("filter_mode", offset_of!(ShadowUniform, filter)),
+            ("padding", offset_of!(ShadowUniform, padding)),
+        ];
+        assert_uniform_layout(&module, "shadow", 3, size_of::<ShadowUniform>(), &fields);
+        let depth_module = wgsl::parse_str(crate::shadow_pipeline::SHADOW_SHADER_SOURCE)
+            .expect("Invalid shadow shader");
+        Validator::new(ValidationFlags::all(), Capabilities::default())
+            .validate(&depth_module)
+            .expect("Shadow shader validation failed");
+        assert_uniform_layout(
+            &depth_module,
+            "shadow",
+            0,
+            size_of::<ShadowUniform>(),
+            &fields,
+        );
     }
 }

@@ -552,11 +552,21 @@ async fn render_selected_pixels(
     queue: &wgpu::Queue,
     pipeline: &wgpu::RenderPipeline,
     lighting_binding: &crate::lighting::LightingBinding,
+    shadows: &crate::ShadowBinding,
     selected: &[&crate::render_object::RenderObject],
     camera: Option<&crate::uniform::CameraBinding>,
 ) -> Vec<u8> {
     let resolved: Vec<_> = selected.iter().map(|object| object.selected(0)).collect();
-    render_resolved_pixels(device, queue, pipeline, lighting_binding, &resolved, camera).await
+    render_resolved_pixels(
+        device,
+        queue,
+        pipeline,
+        lighting_binding,
+        shadows,
+        &resolved,
+        camera,
+    )
+    .await
 }
 
 pub(crate) async fn render_resolved_pixels(
@@ -564,9 +574,34 @@ pub(crate) async fn render_resolved_pixels(
     queue: &wgpu::Queue,
     pipeline: &wgpu::RenderPipeline,
     lighting_binding: &crate::lighting::LightingBinding,
+    shadows: &crate::ShadowBinding,
     selected: &[crate::render_object::SelectedRenderObject<'_>],
     camera: Option<&crate::uniform::CameraBinding>,
 ) -> Vec<u8> {
+    let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("Culling Test Encoder"),
+    });
+    render_resolved_pixels_in_encoder(
+        (device, queue, encoder),
+        pipeline,
+        lighting_binding,
+        shadows,
+        selected,
+        camera,
+    )
+    .await
+}
+
+/// Allow a shadow pass to be recorded before the main pass in the same submission.
+pub(crate) async fn render_resolved_pixels_in_encoder(
+    gpu: (&wgpu::Device, &wgpu::Queue, wgpu::CommandEncoder),
+    pipeline: &wgpu::RenderPipeline,
+    lighting_binding: &crate::lighting::LightingBinding,
+    shadows: &crate::ShadowBinding,
+    selected: &[crate::render_object::SelectedRenderObject<'_>],
+    camera: Option<&crate::uniform::CameraBinding>,
+) -> Vec<u8> {
+    let (device, queue, mut encoder) = gpu;
     use crate::depth::DepthBuffer;
     const WIDTH: u32 = 64;
     const HEIGHT: u32 = 64;
@@ -626,10 +661,6 @@ pub(crate) async fn render_resolved_pixels(
         mapped_at_creation: false,
     });
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("Culling Test Encoder"),
-    });
-
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Culling Test Pass"),
@@ -669,6 +700,7 @@ pub(crate) async fn render_resolved_pixels(
         });
 
         pass.set_pipeline(pipeline);
+        pass.set_bind_group(3, shadows.sampling_bind_group(), &[]);
 
         pass.set_bind_group(1, lighting_binding.bind_group(), &[]);
         if let Some(camera) = camera {
@@ -773,6 +805,7 @@ fn culling_modes_preserve_offscreen_pixels_and_dynamic_bounds() {
         let lighting = SceneLighting::default();
         let lighting_binding = LightingBinding::new(&device, &lighting_layout, lighting);
         lighting_binding.update(&queue, lighting, [0.0, 0.0, 5.0]);
+        let shadows = crate::ShadowBinding::disabled(&device, &queue).unwrap();
         let pipeline = create_mesh_pipeline(
             &device,
             &create_mesh_shader(&device),
@@ -780,6 +813,7 @@ fn culling_modes_preserve_offscreen_pixels_and_dynamic_bounds() {
             &transform_layout,
             &lighting_layout,
             &material_layout,
+            shadows.sampling_layout(),
         );
         let mesh = Arc::new(Mesh::new(&device, &QUAD_VERTICES, &QUAD_INDICES).unwrap());
         let texture = cache.white_texture(&device, &queue);
@@ -894,9 +928,16 @@ fn culling_modes_preserve_offscreen_pixels_and_dynamic_bounds() {
                     .all(|(a, b)| std::ptr::eq(*a, *b))
             );
             assert!(hier.primitive_tests < flat.primitive_tests);
-            let reference =
-                render_selected_pixels(&device, &queue, &pipeline, &lighting_binding, &all, None)
-                    .await;
+            let reference = render_selected_pixels(
+                &device,
+                &queue,
+                &pipeline,
+                &lighting_binding,
+                &shadows,
+                &all,
+                None,
+            )
+            .await;
             assert!(
                 reference
                     .as_chunks::<4>()
@@ -911,6 +952,7 @@ fn culling_modes_preserve_offscreen_pixels_and_dynamic_bounds() {
                     &queue,
                     &pipeline,
                     &lighting_binding,
+                    &shadows,
                     &individual,
                     None
                 )
@@ -923,6 +965,7 @@ fn culling_modes_preserve_offscreen_pixels_and_dynamic_bounds() {
                     &queue,
                     &pipeline,
                     &lighting_binding,
+                    &shadows,
                     &hierarchical,
                     None,
                 )
@@ -964,6 +1007,7 @@ fn instanced_batches_preserve_resources_and_offscreen_pixels() {
         let camera = CameraBinding::new(&device, &camera_layout);
         let shader = create_mesh_shader(&device);
         let format = wgpu::TextureFormat::Rgba8Unorm;
+        let shadows = crate::ShadowBinding::disabled(&device, &queue).unwrap();
         let reference = create_mesh_pipeline(
             &device,
             &shader,
@@ -971,6 +1015,7 @@ fn instanced_batches_preserve_resources_and_offscreen_pixels() {
             &transform_layout,
             &lighting_layout,
             &material_layout,
+            shadows.sampling_layout(),
         );
         let instanced = create_instanced_pipeline(
             &device,
@@ -979,6 +1024,7 @@ fn instanced_batches_preserve_resources_and_offscreen_pixels() {
             &camera_layout,
             &lighting_layout,
             &material_layout,
+            shadows.sampling_layout(),
         );
         let mesh = Arc::new(Mesh::new(&device, &QUAD_VERTICES, &QUAD_INDICES).unwrap());
         let other_mesh = Arc::new(Mesh::new(&device, &QUAD_VERTICES, &QUAD_INDICES).unwrap());
@@ -1064,13 +1110,16 @@ fn instanced_batches_preserve_resources_and_offscreen_pixels() {
         assert_eq!(buffer.buffer().unwrap().size(), previous_size);
         assert_eq!(buffer.upload(&device, &queue, &[]), Some(0));
         assert_eq!(buffer.capacity(), 4);
-        let expected =
-            render_selected_pixels(&device, &queue, &reference, &light, &selected, None).await;
+        let expected = render_selected_pixels(
+            &device, &queue, &reference, &light, &shadows, &selected, None,
+        )
+        .await;
         let actual = render_selected_pixels(
             &device,
             &queue,
             &instanced,
             &light,
+            &shadows,
             &selected,
             Some(&camera),
         )

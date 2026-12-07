@@ -325,3 +325,93 @@ pub(crate) fn create_performance_model(
     ];
     Model::new(nodes, primitives)
 }
+
+/// Client-only demonstration; the root owns a floor and several opaque casters.
+pub(crate) fn create_shadow_demo(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    cache: &mut ResourceCache,
+) -> Model {
+    let white = cache.white_texture(device, queue);
+    let sampler = cache.get_sampler(device, SamplerConfig::default());
+    let material = |value| {
+        Arc::new(MaterialBinding::new(
+            device, layout, value, &white, &sampler,
+        ))
+    };
+    let matte = material(Material {
+        base_color: [0.65, 0.65, 0.65],
+        ..Material::MATTE
+    });
+    let toon = material(Material {
+        base_color: [0.85, 0.45, 0.18],
+        ..Material::TOON
+    });
+    let cube = Arc::new(LodChain::single(
+        cache
+            .cuboid_mesh(device, 1.0, 1.0, 1.0)
+            .expect("Valid cube"),
+    ));
+    let sphere = Arc::new(LodChain::single(
+        cache
+            .sphere_mesh(device, 0.75, 32, 16)
+            .expect("Valid sphere"),
+    ));
+    let cylinder = Arc::new(LodChain::single(
+        cache
+            .cylinder_mesh(device, 0.6, 2.0, 32)
+            .expect("Valid cylinder"),
+    ));
+    let mut nodes = vec![ModelNode {
+        source_index: 0,
+        parent: None,
+        local: Mat4::IDENTITY,
+    }];
+    let mut primitives = Vec::new();
+    for (lod, material, position, scale) in [
+        (
+            Arc::clone(&cube),
+            Arc::clone(&matte),
+            Vec3::new(0.0, -0.65, -5.0),
+            Vec3::new(30.0, 0.3, 20.0),
+        ),
+        (
+            Arc::clone(&cube),
+            Arc::clone(&toon),
+            Vec3::new(-2.0, 0.5, -5.0),
+            Vec3::splat(2.0),
+        ),
+        (
+            sphere,
+            Arc::clone(&toon),
+            Vec3::new(1.0, 0.25, -5.0),
+            Vec3::ONE,
+        ),
+        (
+            cylinder,
+            Arc::clone(&matte),
+            Vec3::new(3.0, 0.5, -7.0),
+            Vec3::ONE,
+        ),
+        (
+            cube,
+            matte,
+            Vec3::new(13.0, 4.5, -2.0),
+            Vec3::new(1.5, 10.0, 1.5),
+        ),
+    ] {
+        let node = nodes.len();
+        nodes.push(ModelNode {
+            source_index: node,
+            parent: Some(0),
+            local: Mat4::from_scale_rotation_translation(scale, Quat::IDENTITY, position),
+        });
+        primitives.push(ModelPrimitive {
+            lod,
+            material,
+            node,
+        });
+    }
+    Model::new(nodes, primitives)
+}

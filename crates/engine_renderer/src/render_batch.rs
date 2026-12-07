@@ -12,9 +12,12 @@ struct BatchKey {
 }
 
 impl BatchKey {
-    fn new(object: SelectedRenderObject<'_>) -> Self {
+    fn new(object: SelectedRenderObject<'_>, depth_only: bool) -> Self {
         let (mesh, material) = object.resource_identity();
-        Self { mesh, material }
+        Self {
+            mesh,
+            material: if depth_only { 0 } else { material },
+        }
     }
 }
 
@@ -38,6 +41,19 @@ impl RenderBatchBuilder {
     /// and relative instance order inside each batch. False means the draw range
     /// cannot represent the selected count; the caller can use the reference path.
     pub(crate) fn rebuild(&mut self, selected: &[SelectedRenderObject<'_>]) -> bool {
+        self.rebuild_with_policy(selected, false)
+    }
+
+    /// Opaque depth-only draws do not read material resources.
+    pub(crate) fn rebuild_shadows(&mut self, selected: &[SelectedRenderObject<'_>]) -> bool {
+        self.rebuild_with_policy(selected, true)
+    }
+
+    fn rebuild_with_policy(
+        &mut self,
+        selected: &[SelectedRenderObject<'_>],
+        depth_only: bool,
+    ) -> bool {
         self.batches.clear();
         self.instances.clear();
         self.assignments.clear();
@@ -49,7 +65,7 @@ impl RenderBatchBuilder {
 
         // First pass: assign each object to a batch and count its instances.
         for (index, &object) in selected.iter().enumerate() {
-            let key = BatchKey::new(object);
+            let key = BatchKey::new(object, depth_only);
             let batch_index = *self.lookup.entry(key).or_insert_with(|| {
                 let batch_index = self.batches.len();
                 self.batches.push(RenderBatch {
@@ -78,7 +94,10 @@ impl RenderBatchBuilder {
             .resize(selected.len(), InstanceData::zeroed());
         for (&object, &batch_index) in selected.iter().zip(&self.assignments) {
             let batch = &mut self.batches[batch_index];
-            debug_assert!(BatchKey::new(selected[batch.representative]) == BatchKey::new(object));
+            debug_assert!(
+                BatchKey::new(selected[batch.representative], depth_only)
+                    == BatchKey::new(object, depth_only)
+            );
             let (model, normal) = object.object.render_matrices();
             self.instances[batch.instances.end as usize] = InstanceData::new(model, normal);
             batch.instances.end += 1;

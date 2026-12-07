@@ -14,6 +14,7 @@ use crate::render_batch::RenderBatchBuilder;
 use crate::render_object::RenderObject;
 use crate::resource_cache::ResourceCache;
 use crate::sampler::SamplerConfig;
+use crate::shadow::{ShadowDrawOptions, ShadowPass};
 use crate::uniform::{CameraBinding, CameraUniform, TransformBinding, TransformUniform};
 
 use crate::pipeline::{create_instanced_pipeline, create_mesh_pipeline};
@@ -23,7 +24,10 @@ use std::{borrow::Borrow, collections::BTreeMap, path::Path, time::Instant};
 
 use crate::RenderOutcome;
 use crate::surface::{ResizeAction, resize_action};
-use crate::{LodStats, RenderStats, SubmissionPath, SubmissionStats, VisibilityStats};
+use crate::{
+    LodStats, RenderStats, ShadowBias, ShadowBinding, ShadowCamera, ShadowCulling, ShadowFilter,
+    ShadowMap, ShadowStats, ShadowVolume, SubmissionPath, SubmissionStats, VisibilityStats,
+};
 use std::sync::Arc;
 use wgpu::CurrentSurfaceTexture;
 
@@ -59,6 +63,15 @@ pub struct Renderer {
     camera_binding: Option<CameraBinding>,
     instancing_enabled: bool,
     lod_enabled: bool,
+    shadows_enabled: bool,
+    shadow_bias: ShadowBias,
+    shadow_filter: ShadowFilter,
+    shadow_culling: ShadowCulling,
+    shadow_lod_enabled: bool,
+    shadow_pass: Option<ShadowPass>,
+    disabled_shadows: ShadowBinding,
+    shadow_debug: bool,
+    shadow_debug_pipeline: wgpu::RenderPipeline,
 
     camera: Camera,
     depth_buffer: DepthBuffer,
@@ -183,6 +196,13 @@ impl Renderer {
             (Vec::new(), None)
         };
 
+        let disabled_shadows = ShadowBinding::disabled(&device, &queue)?;
+
+        let shadow_debug_pipeline = crate::shadow_debug::create_pipeline(
+            &device,
+            config.format,
+            disabled_shadows.sampling_layout(),
+        );
         // Create the mesh pipeline.
         let mesh_pipeline = create_mesh_pipeline(
             &device,
@@ -191,6 +211,7 @@ impl Renderer {
             &transform_layout,
             &lighting_layout,
             &material_layout,
+            disabled_shadows.sampling_layout(),
         );
 
         let camera_layout = InstanceData::is_supported(&device.limits())
@@ -203,6 +224,7 @@ impl Renderer {
                 layout,
                 &lighting_layout,
                 &material_layout,
+                disabled_shadows.sampling_layout(),
             )
         });
 
@@ -231,6 +253,15 @@ impl Renderer {
             camera_binding,
             instancing_enabled: true,
             lod_enabled: true,
+            shadows_enabled: false,
+            shadow_bias: ShadowBias::default(),
+            shadow_filter: ShadowFilter::default(),
+            shadow_culling: ShadowCulling::default(),
+            shadow_lod_enabled: true,
+            shadow_pass: None,
+            disabled_shadows,
+            shadow_debug: false,
+            shadow_debug_pipeline,
             transform_layout,
             lighting_layout,
             lighting_binding,
@@ -296,6 +327,20 @@ impl Renderer {
             &mut self.resource_cache,
         );
         self.register_model(Arc::new(model))
+    }
+
+    /// Spawn a client-side shadow demonstration without changing simulation state.
+    pub fn spawn_shadow_demo(&mut self) -> Result<ModelInstanceId, RendererError> {
+        let model = crate::demo_scene::create_shadow_demo(
+            &self.device,
+            &self.queue,
+            &self.material_layout,
+            &mut self.resource_cache,
+        );
+        let id = self.register_model(Arc::new(model))?;
+        let result = self.spawn_model_instance(id, Mat4::IDENTITY);
+        self.unload_model(id);
+        result
     }
 
     pub fn model_nodes(&self, model: ModelId) -> Option<&[ModelNode]> {
@@ -567,6 +612,103 @@ impl Renderer {
     pub fn set_directional_light(&mut self, direction: [f32; 3], color: [f32; 3], intensity: f32) {
         self.scene_lighting.directional = DirectionalLight::new(direction, color, intensity);
     }
+    /// Configure and enable directional depth rendering. Invalid CPU settings
+    /// leave the previous configuration untouched. No main pipeline is rebuilt.
+    pub fn configure_shadows(
+        &mut self,
+        volume: ShadowVolume,
+        resolution: u32,
+    ) -> Result<(), RendererError> {
+        let direction = Vec3::from_array(self.scene_lighting.directional.direction);
+        let camera = ShadowCamera::new(direction, volume)?;
+        if let Some(shadows) = &mut self.shadow_pass {
+            shadows.binding.resize(&self.device, resolution)?;
+            shadows.volume = volume;
+        } else {
+            self.shadow_pass = Some(ShadowPass::new(
+                &self.device,
+                &camera,
+                resolution,
+                self.disabled_shadows.sampling_layout(),
+                self.shadow_bias,
+            )?);
+        }
+        self.shadows_enabled = true;
+        Ok(())
+    }
+
+    /// Allocate lazily on first enable. Disabling retains reusable resources.
+    pub fn set_shadows_enabled(&mut self, enabled: bool) -> Result<(), RendererError> {
+        if enabled && self.shadow_pass.is_none() {
+            let volume = ShadowVolume::new(Vec3::ZERO, 40.0, 40.0, 1.0, 60.0)?;
+            return self.configure_shadows(volume, ShadowMap::DEFAULT_RESOLUTION);
+        }
+        self.shadows_enabled = enabled;
+        Ok(())
+    }
+
+    pub fn shadows_enabled(&self) -> bool {
+        self.shadows_enabled
+    }
+
+    /// Set validated bias values without enabling shadows or resizing their map.
+    /// Rasterizer changes rebuild only the already allocated shadow pipelines.
+    pub fn set_shadow_bias(&mut self, bias: ShadowBias) {
+        if let Some(shadows) = &mut self.shadow_pass {
+            shadows.set_bias(&self.device, bias);
+        }
+        self.shadow_bias = bias;
+    }
+
+    #[must_use]
+    pub fn shadow_bias(&self) -> ShadowBias {
+        self.shadow_bias
+    }
+
+    /// Select hard shadows or PCF without recreating GPU resources.
+    pub fn set_shadow_filter(&mut self, filter: ShadowFilter) {
+        self.shadow_filter = filter;
+    }
+
+    #[must_use]
+    pub fn shadow_filter(&self) -> ShadowFilter {
+        self.shadow_filter
+    }
+
+    /// Select caster culling independently of the main camera's settings.
+    pub fn set_shadow_culling(&mut self, culling: ShadowCulling) {
+        self.shadow_culling = culling;
+    }
+
+    #[must_use]
+    pub fn shadow_culling(&self) -> ShadowCulling {
+        self.shadow_culling
+    }
+
+    /// Disabled forces reference geometry for every shadow caster.
+    pub fn set_shadow_lod_enabled(&mut self, enabled: bool) {
+        self.shadow_lod_enabled = enabled;
+    }
+
+    #[must_use]
+    pub fn shadow_lod_enabled(&self) -> bool {
+        self.shadow_lod_enabled
+    }
+
+    /// Display the real depth map after the main pass when shadows are active.
+    pub fn set_shadow_debug(&mut self, enabled: bool) {
+        self.shadow_debug = enabled;
+    }
+
+    pub fn shadow_debug(&self) -> bool {
+        self.shadow_debug
+    }
+
+    /// Contents may be stale until a successful enabled frame is submitted.
+    pub fn shadow_map(&self) -> Option<&ShadowMap> {
+        self.shadow_pass.as_ref().map(|pass| pass.binding.map())
+    }
+
     fn reconfigure_surface(&mut self) {
         let size = self.window.inner_size();
 
@@ -605,6 +747,7 @@ impl Renderer {
                 &self.transform_layout,
                 &self.lighting_layout,
                 &self.material_layout,
+                self.disabled_shadows.sampling_layout(),
             ))
         } else {
             None
@@ -620,6 +763,11 @@ impl Renderer {
             .resize(&self.device, self.config.width, self.config.height);
         if let Some(pipeline) = new_pipeline {
             self.mesh_pipeline = pipeline;
+            self.shadow_debug_pipeline = crate::shadow_debug::create_pipeline(
+                &self.device,
+                self.config.format,
+                self.disabled_shadows.sampling_layout(),
+            );
             self.instanced_pipeline = self.camera_layout.as_ref().map(|layout| {
                 create_instanced_pipeline(
                     &self.device,
@@ -628,6 +776,7 @@ impl Renderer {
                     layout,
                     &self.lighting_layout,
                     &self.material_layout,
+                    self.disabled_shadows.sampling_layout(),
                 )
             });
         }
@@ -871,8 +1020,84 @@ impl Renderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Main Command Encoder"),
+                label: Some("Frame Command Encoder"),
             });
+        // Record light-space depth before borrowing the scene mutably for main LOD.
+        // Every persistent primitive is a candidate, even outside the camera frustum.
+        let mut shadow_stats = ShadowStats::default();
+        if self.shadows_enabled
+            && let Some(shadows) = &mut self.shadow_pass
+        {
+            let camera_start = Instant::now();
+            let camera = ShadowCamera::new(
+                Vec3::from_array(self.scene_lighting.directional.direction),
+                shadows.volume,
+            )?;
+            shadow_stats.enabled = true;
+            shadow_stats.camera_time = camera_start.elapsed();
+            let selection_start = Instant::now();
+            let mut shadow_visibility = VisibilityStats::default();
+            let frustum =
+                (self.shadow_culling != ShadowCulling::Disabled).then_some(camera.frustum());
+            let resolution = shadows.binding.map().resolution();
+            let visible = select_render_objects(
+                self.objects.iter(),
+                self.instances
+                    .values()
+                    .map(|instance| (instance.world_aabb(), instance.objects().iter())),
+                self.shadow_culling == ShadowCulling::Hierarchical,
+                frustum,
+                &mut shadow_visibility,
+            );
+            shadow_visibility.selected = visible.len() as u64;
+            shadow_visibility.selection_time = selection_start.elapsed();
+            let lod_start = Instant::now();
+            let selected: Vec<_> = visible
+                .into_iter()
+                .map(|object| {
+                    let level = if self.shadow_lod_enabled && object.has_lod_alternatives() {
+                        shadow_stats.lod.evaluated += 1;
+                        object.shadow_lod(camera.view_projection_matrix(), resolution)
+                    } else {
+                        0
+                    };
+                    let selected = object.selected(level);
+                    shadow_stats.lod.record_primitive(
+                        level,
+                        object.mesh().index_count(),
+                        selected.mesh().index_count(),
+                    );
+                    selected
+                })
+                .collect();
+            shadow_stats.lod.selection_time = lod_start.elapsed();
+            shadow_stats.resolution = resolution;
+            shadow_stats.submission = shadows.record(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &camera,
+                &selected,
+                ShadowDrawOptions {
+                    instancing_enabled: self.instancing_enabled,
+                    filter: self.shadow_filter,
+                },
+            );
+            shadow_visibility.draw_calls = shadow_stats.submission.draw_calls;
+            // Light matrix plus individual model uniforms, if any.
+            shadow_visibility.uniform_uploads = shadow_stats.submission.gpu_writes
+                - u64::from(shadow_stats.submission.instance_upload_bytes != 0);
+            shadow_stats.visibility = shadow_visibility;
+        }
+
+        let shadow_group = if self.shadows_enabled
+            && let Some(shadows) = &self.shadow_pass
+        {
+            shadows.binding.sampling_bind_group()
+        } else {
+            self.disabled_shadows.sampling_bind_group()
+        };
+
         // 4. Compute the shared camera matrix.
         let view_projection = self
             .camera
@@ -1031,6 +1256,7 @@ impl Renderer {
             });
             if let Some((pipeline, camera, buffer)) = instanced {
                 render_pass.set_pipeline(pipeline);
+                render_pass.set_bind_group(3, shadow_group, &[]);
                 render_pass.set_bind_group(0, camera.bind_group(), &[]);
                 render_pass.set_bind_group(1, self.lighting_binding.bind_group(), &[]);
                 render_pass.set_vertex_buffer(1, buffer.slice(..));
@@ -1045,6 +1271,7 @@ impl Renderer {
                 }
             } else {
                 render_pass.set_pipeline(&self.mesh_pipeline);
+                render_pass.set_bind_group(3, shadow_group, &[]);
                 render_pass.set_bind_group(1, self.lighting_binding.bind_group(), &[]);
 
                 for &object in &visible_objects {
@@ -1062,6 +1289,18 @@ impl Renderer {
         // Release scene references before any surface reconfiguration.
         drop(visible_objects);
 
+        if self.shadow_debug && shadow_stats.enabled {
+            let start = Instant::now();
+            crate::shadow_debug::record(
+                &mut encoder,
+                &view,
+                &self.shadow_debug_pipeline,
+                shadow_group,
+            );
+            shadow_stats.debug_draws = 1;
+            shadow_stats.debug_time = start.elapsed();
+        }
+
         // 8. Submit the recorded commands.
 
         self.queue.submit([encoder.finish()]);
@@ -1074,6 +1313,7 @@ impl Renderer {
         self.stats.record_visibility(visibility);
         self.stats.record_submission(submission);
         self.stats.record_lod(lod_stats);
+        self.stats.record_shadow(shadow_stats);
 
         // 10. Handle a suboptimal surface.
 

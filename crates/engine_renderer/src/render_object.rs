@@ -96,6 +96,12 @@ impl RenderObject {
             .select(&mut state, self.lod_size(view_projection, width, height))
     }
 
+    /// Resolve shadow geometry from light-space texels, not camera history.
+    pub(crate) fn shadow_lod(&self, view_projection: Mat4, resolution: u32) -> usize {
+        self.lod
+            .select_shadow(self.lod_size(view_projection, resolution, resolution))
+    }
+
     fn lod_size(&self, view_projection: Mat4, width: u32, height: u32) -> Option<f64> {
         if self.lod.has_alternatives() {
             self.world_bounds.and_then(|bounds| {

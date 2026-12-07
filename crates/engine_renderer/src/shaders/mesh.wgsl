@@ -29,6 +29,14 @@ struct LightingUniform {
     camera_padding: f32,
 }
 
+struct ShadowUniform {
+    view_projection: mat4x4<f32>,
+    enabled: u32,
+    receiver_bias: f32,
+    filter_mode: u32,
+    padding: u32,
+}
+
 struct MaterialUniform {
     base_color: vec3<f32>,
     specular_strength: f32,
@@ -59,6 +67,15 @@ var base_color_texture: texture_2d<f32>;
 
 @group(2) @binding(2)
 var base_color_sampler: sampler;
+
+@group(3) @binding(0)
+var<uniform> shadow: ShadowUniform;
+
+@group(3) @binding(1)
+var shadow_map: texture_depth_2d;
+
+@group(3) @binding(2)
+var shadow_sampler: sampler_comparison;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -247,6 +264,52 @@ fn visualize_checkerboard(
     return mix(dark, light, parity);
 }
 
+// Compare in the same light-space depth convention as the depth-only pass.
+fn shadow_visibility(world_position: vec3<f32>) -> f32 {
+    if shadow.enabled == 0u {
+        return 1.0;
+    }
+
+    let clip = shadow.view_projection * vec4<f32>(world_position, 1.0);
+    if clip.w <= 0.0 {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+
+    // Outside the finite light volume there is no reliable occlusion data.
+    if !all(uv >= vec2<f32>(0.0)) || !all(uv <= vec2<f32>(1.0))
+        || !(ndc.z >= 0.0 && ndc.z <= 1.0)
+    {
+        return 1.0;
+    }
+
+    // Test the original volume first, then bias the normalized reference depth.
+    let reference_depth = max(ndc.z - shadow.receiver_bias, 0.0);
+    if shadow.filter_mode == 0u {
+        return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, reference_depth);
+    }
+
+    // Average comparisons, not depths. The map has only mip level zero.
+    // Taps outside the finite map contribute unoccluded light rather than
+    // extending the edge texels beyond the light volume.
+    let texel = vec2<f32>(1.0) / vec2<f32>(textureDimensions(shadow_map));
+    var visibility = 0.0;
+    for (var y = -1; y <= 1; y += 1) {
+        for (var x = -1; x <= 1; x += 1) {
+            let tap = uv + vec2<f32>(f32(x), f32(y)) * texel;
+            if all(tap >= vec2<f32>(0.0)) && all(tap <= vec2<f32>(1.0)) {
+                visibility += textureSampleCompareLevel(
+                    shadow_map, shadow_sampler, tap, reference_depth,
+                );
+            } else {
+                visibility += 1.0;
+            }
+        }
+    }
+    return visibility / 9.0;
+}
+
 @fragment
 fn fs_main(
     @location(0) color: vec3<f32>,
@@ -354,9 +417,10 @@ fn fs_main(
         }
     }
 
+    let visibility = shadow_visibility(world_position);
     let final_color =
-        surface_color * (ambient + diffuse)
-        + specular
+        surface_color * (ambient + visibility * diffuse)
+        + visibility * specular
         + rim;
 
     return vec4<f32>(final_color, 1.0);

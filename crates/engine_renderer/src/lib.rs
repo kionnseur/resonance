@@ -28,6 +28,13 @@ mod resource_cache;
 mod sampler;
 mod screen_size;
 mod shader;
+mod shadow;
+mod shadow_bias;
+mod shadow_camera;
+mod shadow_debug;
+mod shadow_map;
+mod shadow_options;
+mod shadow_pipeline;
 mod stats;
 mod surface;
 mod texture;
@@ -39,8 +46,13 @@ pub use frustum::{Frustum, Plane, Visibility};
 pub use model::{ModelId, ModelInstanceId, ModelNode};
 pub use outcome::RenderOutcome;
 pub use renderer::Renderer;
+pub use shadow_bias::{ShadowBias, ShadowBiasError};
+pub use shadow_camera::{ShadowCamera, ShadowCameraError, ShadowVolume};
+pub use shadow_map::{ShadowBinding, ShadowMap, ShadowUniform};
+pub use shadow_options::{ShadowCulling, ShadowFilter};
 pub use stats::{
-    LodStats, RenderStats, SubmissionPath, SubmissionStats, SubmissionTotals, VisibilityStats,
+    LodStats, RenderStats, ShadowStats, ShadowTotals, SubmissionPath, SubmissionStats,
+    SubmissionTotals, VisibilityStats,
 };
 
 #[cfg(test)]
@@ -54,3 +66,6 @@ mod chapter9_tests;
 
 #[cfg(test)]
 mod chapter10_tests;
+
+#[cfg(test)]
+mod chapter11_tests;

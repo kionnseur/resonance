@@ -502,6 +502,7 @@ fn alternative_mesh_identity_and_pixels_match_both_submission_paths() {
         let camera = CameraBinding::new(&device, &camera_layout);
         let shader = create_mesh_shader(&device);
         let format = wgpu::TextureFormat::Rgba8Unorm;
+        let shadows = crate::ShadowBinding::disabled(&device, &queue).unwrap();
         let reference = create_mesh_pipeline(
             &device,
             &shader,
@@ -509,6 +510,7 @@ fn alternative_mesh_identity_and_pixels_match_both_submission_paths() {
             &transform,
             &lighting_layout,
             &material_layout,
+            shadows.sampling_layout(),
         );
         let instanced = create_instanced_pipeline(
             &device,
@@ -517,14 +519,18 @@ fn alternative_mesh_identity_and_pixels_match_both_submission_paths() {
             &camera_layout,
             &lighting_layout,
             &material_layout,
+            shadows.sampling_layout(),
         );
-        let expected =
-            render_resolved_pixels(&device, &queue, &reference, &light, &selected, None).await;
+        let expected = render_resolved_pixels(
+            &device, &queue, &reference, &light, &shadows, &selected, None,
+        )
+        .await;
         let actual = render_resolved_pixels(
             &device,
             &queue,
             &instanced,
             &light,
+            &shadows,
             &selected,
             Some(&camera),
         )
@@ -541,8 +547,16 @@ fn alternative_mesh_identity_and_pixels_match_both_submission_paths() {
             assert!(a.abs_diff(b) <= 1, "Offscreen LOD pixel mismatch");
         }
         let all_reference: Vec<_> = objects.iter().map(|object| object.selected(0)).collect();
-        let detailed =
-            render_resolved_pixels(&device, &queue, &reference, &light, &all_reference, None).await;
+        let detailed = render_resolved_pixels(
+            &device,
+            &queue,
+            &reference,
+            &light,
+            &shadows,
+            &all_reference,
+            None,
+        )
+        .await;
         assert_ne!(
             detailed, expected,
             "Alternative geometry must affect rendered pixels"

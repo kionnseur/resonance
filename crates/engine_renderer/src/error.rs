@@ -94,6 +94,7 @@ pub enum RendererError {
     UnsupportedSurface,
     SurfaceValidation,
     Texture(TextureError),
+    ShadowCamera(crate::ShadowCameraError),
     ModelImport(String),
     SceneInstance(String),
 }
@@ -125,6 +126,7 @@ impl fmt::Display for RendererError {
             Self::Texture(error) => {
                 write!(f, "Texture error: {error}")
             }
+            Self::ShadowCamera(error) => write!(f, "Shadow camera error: {error}"),
         }
     }
 }
@@ -136,6 +138,7 @@ impl Error for RendererError {
             Self::RequestAdapter(error) => Some(error),
             Self::RequestDevice(error) => Some(error),
             Self::Texture(error) => Some(error),
+            Self::ShadowCamera(error) => Some(error),
             Self::UnsupportedSurface
             | Self::SurfaceValidation
             | Self::ModelImport(_)
@@ -163,5 +166,11 @@ impl From<wgpu::RequestAdapterError> for RendererError {
 impl From<wgpu::RequestDeviceError> for RendererError {
     fn from(error: wgpu::RequestDeviceError) -> Self {
         Self::RequestDevice(error)
+    }
+}
+
+impl From<crate::ShadowCameraError> for RendererError {
+    fn from(error: crate::ShadowCameraError) -> Self {
+        Self::ShadowCamera(error)
     }
 }

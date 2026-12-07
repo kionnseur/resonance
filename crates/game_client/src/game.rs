@@ -1,4 +1,4 @@
-use engine_renderer::{RenderOutcome, Renderer};
+use engine_renderer::{ModelInstanceId, RenderOutcome, Renderer, ShadowCulling, ShadowFilter};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -23,6 +23,7 @@ pub struct ResonanceGame {
     demo_scene: Option<engine_core::scene::SceneId>,
 
     performance_scene: Option<engine_core::scene::SceneId>,
+    shadow_demo: Option<ModelInstanceId>,
     renderer: Option<Renderer>,
     extraction: crate::render_extraction::RenderExtraction,
     actions: ActionMap<GameAction>,
@@ -51,6 +52,7 @@ impl ResonanceGame {
             local_player,
             demo_scene: Some(demo_scene),
             performance_scene: None,
+            shadow_demo: None,
             renderer: None,
             extraction: Default::default(),
             actions: default_bindings(),
@@ -163,6 +165,80 @@ impl ResonanceGame {
                 renderer.reset_stats();
                 self.last_render_report = Instant::now();
             }
+        }
+    }
+
+    fn update_shadow_demo(&mut self, input: &InputState) {
+        if self.input_context != InputContext::Exploration {
+            return;
+        }
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        let mut changed = false;
+        if input.just_pressed(Key::G) {
+            if let Some(id) = self.shadow_demo.take() {
+                renderer.despawn_model_instance(id);
+                changed = true;
+            } else {
+                match renderer.spawn_shadow_demo() {
+                    Ok(id) => {
+                        self.shadow_demo = Some(id);
+                        renderer.reset_camera();
+                        renderer.move_camera([0.0, 1.0, 0.0], 4.0);
+                        renderer.move_camera([0.0, 0.0, -1.0], 5.0);
+                        self.camera_yaw = 0.0;
+                        self.camera_pitch = -20.0;
+                        if let Err(error) = renderer.set_shadows_enabled(true) {
+                            eprintln!("[Shadows] {error}");
+                        }
+                        changed = true;
+                    }
+                    Err(error) => eprintln!("[Shadow demo] {error}"),
+                }
+            }
+        }
+        if input.just_pressed(Key::H) {
+            let enabled = !renderer.shadows_enabled();
+            match renderer.set_shadows_enabled(enabled) {
+                Ok(()) => changed = true,
+                Err(error) => eprintln!("[Shadows] {error}"),
+            }
+        }
+        if input.just_pressed(Key::M) {
+            renderer.set_shadow_debug(!renderer.shadow_debug());
+            changed = true;
+        }
+        if input.just_pressed(Key::J) {
+            renderer.set_shadow_filter(match renderer.shadow_filter() {
+                ShadowFilter::Hard => ShadowFilter::Pcf3x3,
+                ShadowFilter::Pcf3x3 => ShadowFilter::Hard,
+            });
+            changed = true;
+        }
+        if input.just_pressed(Key::K) {
+            renderer.set_shadow_culling(match renderer.shadow_culling() {
+                ShadowCulling::Disabled => ShadowCulling::Individual,
+                ShadowCulling::Individual => ShadowCulling::Hierarchical,
+                ShadowCulling::Hierarchical => ShadowCulling::Disabled,
+            });
+            changed = true;
+        }
+        if input.just_pressed(Key::N) {
+            renderer.set_shadow_lod_enabled(!renderer.shadow_lod_enabled());
+            changed = true;
+        }
+        if changed {
+            println!(
+                "[Shadows] enabled={} debug={} filter={:?} culling={:?} LOD={}",
+                renderer.shadows_enabled(),
+                renderer.shadow_debug(),
+                renderer.shadow_filter(),
+                renderer.shadow_culling(),
+                renderer.shadow_lod_enabled()
+            );
+            renderer.reset_stats();
+            self.last_render_report = Instant::now();
         }
     }
 
@@ -437,6 +513,39 @@ impl ResonanceGame {
             );
         }
 
+        if let Some(frame) = stats.last_shadow() {
+            let totals = stats.shadow_totals();
+            println!(
+                "[Shadows] enabled={} resolution={} selected={}/{} culled={} path={:?} batches={} draws={} triangles={}/{} bytes={} levels={:?} debug_draws={}",
+                frame.enabled,
+                frame.resolution,
+                frame.visibility.selected,
+                frame.visibility.candidates,
+                frame.visibility.culled(),
+                frame.submission.path,
+                frame.submission.batches,
+                frame.submission.draw_calls,
+                frame.lod.submitted_triangles(),
+                frame.lod.reference_triangles(),
+                frame.submission.uploaded_bytes,
+                frame.lod.levels,
+                frame.debug_draws
+            );
+            if totals.active_frames != 0 {
+                let ms = |time: Duration| time.as_secs_f64() * 1000.0 / totals.active_frames as f64;
+                println!(
+                    "[Shadow CPU averages] {} active frames | {:.3} ms camera | {:.3} ms culling | {:.3} ms LOD | {:.3} ms batches | {:.3} ms uploads | {:.3} ms recording | {:.3} ms debug",
+                    totals.active_frames,
+                    ms(totals.camera_time),
+                    ms(totals.visibility.selection_time),
+                    ms(totals.lod.selection_time),
+                    ms(totals.submission.batch_build_time),
+                    ms(totals.submission.upload_time),
+                    ms(totals.submission.recording_time),
+                    ms(totals.debug_time)
+                );
+            }
+        }
         let spatial = self.simulation.propagation_stats();
         let (valid, total) = renderer.world_bounds_counts();
         println!(
@@ -457,6 +566,7 @@ impl ResonanceGame {
 impl Application for ResonanceGame {
     fn on_start(&mut self) {
         println!("[Game] Resonance started");
+        println!("[Shadows] G: demo | H: toggle | M: depth map | J: filter | K: culling | N: LOD");
         println!("[Culling demo] C: load/unload stress scene | V: cycle culling mode");
         println!("[Batching demo] B: toggle reference/instanced rendering");
         println!("[Demo] Enter: load/unload | E: detach/attach | F: spawn/despawn satellite");
@@ -466,6 +576,7 @@ impl Application for ResonanceGame {
         self.update_input_context(input);
         self.update_demo(input);
         self.update_performance_demo(input);
+        self.update_shadow_demo(input);
 
         let command = self.movement_command(input);
 
@@ -565,6 +676,7 @@ impl Application for ResonanceGame {
             .register_performance_model(&mut renderer, game_simulation::PERFORMANCE_MODEL)
             .expect("Failed to register performance model");
         self.extraction = extraction;
+        self.shadow_demo = None;
         self.renderer = Some(renderer);
         self.last_render_report = Instant::now();
         println!("[Client] Renderer initialized");
