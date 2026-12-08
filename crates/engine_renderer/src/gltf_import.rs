@@ -1,11 +1,6 @@
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
-use crate::model::{Model, ModelNode, ModelPrimitive};
-use glam::Mat4;
+use crate::model::{Model, ModelPrimitive};
 
 use crate::{
     error::RendererError,
@@ -21,7 +16,7 @@ use wgpu::{AddressMode, FilterMode, MipmapFilterMode};
 
 type ImportedPrimitive = (Arc<LodChain>, Arc<MaterialBinding>);
 
-fn invalid(message: impl std::fmt::Display) -> RendererError {
+pub(crate) fn invalid(message: impl std::fmt::Display) -> RendererError {
     RendererError::ModelImport(message.to_string())
 }
 
@@ -81,7 +76,7 @@ fn rgba(data: &gltf::image::Data) -> Result<image::RgbaImage, RendererError> {
     result.ok_or_else(|| invalid("Invalid decoded image length"))
 }
 
-fn geometry(
+pub(crate) fn geometry(
     primitive: &gltf::Primitive<'_>,
     buffers: &[gltf::buffer::Data],
 ) -> Result<MeshData, RendererError> {
@@ -185,57 +180,22 @@ pub(crate) fn load(
 ) -> Result<Model, RendererError> {
     let path = path.canonicalize().map_err(invalid)?;
     let (document, buffers, images) = gltf::import(&path).map_err(invalid)?;
-    if document.extensions_required().next().is_some() {
-        return Err(invalid("Required glTF extensions are not supported"));
-    }
-    let scene = document
-        .default_scene()
-        .or_else(|| document.scenes().next())
-        .ok_or_else(|| invalid("Model has no scene"))?;
-    let mut stack: Vec<_> = scene
-        .nodes()
-        .map(|node| (node, None, Mat4::IDENTITY))
-        .collect();
-    stack.reverse();
-    let mut visited = HashSet::new();
+    let decoded = crate::gltf_animation::decode_scene(&document, &buffers)?;
+    let meshes: Vec<_> = document.meshes().collect();
     let mut mesh_resources: HashMap<usize, Vec<ImportedPrimitive>> = HashMap::new();
     let mut result = Vec::new();
-    let mut nodes = Vec::new();
-    while let Some((node, parent_index, parent)) = stack.pop() {
-        if !visited.insert(node.index()) {
-            return Err(invalid("Repeated or cyclic scene node"));
-        }
-        if node.skin().is_some() {
-            return Err(invalid("Skinned nodes are not supported"));
-        }
-        let local = Mat4::from_cols_array_2d(&node.transform().matrix());
-        let world = parent * local;
-        crate::model::checked_normal_matrix(local)?;
-        crate::model::checked_normal_matrix(world)?;
-        let node_index = nodes.len();
-        nodes.push(ModelNode {
-            source_index: node.index(),
-            parent: parent_index,
-            local,
-        });
-        let children: Vec<_> = node.children().collect();
-        stack.extend(
-            children
-                .into_iter()
-                .rev()
-                .map(|child| (child, Some(node_index), world)),
-        );
-        let Some(mesh) = node.mesh() else { continue };
-        let mesh_index = mesh.index();
+    for imported in decoded.animation.primitives() {
+        let mesh_index = imported.source_mesh;
+        let mesh = &meshes[mesh_index];
         let resources = match mesh_resources.entry(mesh_index) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let mut resources = Vec::new();
                 for primitive in mesh.primitives() {
-                    if primitive.morph_targets().next().is_some() {
-                        return Err(invalid("Morph targets are not supported"));
-                    }
-                    let data = geometry(&primitive, &buffers)?;
+                    let data = decoded
+                        .meshes
+                        .get(&(mesh_index, primitive.index()))
+                        .ok_or_else(|| invalid("Missing decoded geometry"))?;
                     let source = primitive.material();
                     if source.alpha_mode() != gltf::material::AlphaMode::Opaque
                         || source.double_sided()
@@ -275,26 +235,29 @@ pub(crate) fn load(
                     let binding = Arc::new(MaterialBinding::new(
                         device, layout, material, &texture, &sampler,
                     ));
-                    let gpu = cache
-                        .imported_mesh(device, &path, mesh.index(), primitive.index(), &data)
-                        .map_err(invalid)?;
+                    let gpu = if decoded.animation.has_skinning() {
+                        // A freshly decoded influence stream must match the exact mesh revision.
+                        Arc::new(crate::mesh::Mesh::from_data(device, data).map_err(invalid)?)
+                    } else {
+                        cache
+                            .imported_mesh(device, &path, mesh.index(), primitive.index(), data)
+                            .map_err(invalid)?
+                    };
                     resources.push((Arc::new(LodChain::single(gpu)), binding));
                 }
                 entry.insert(resources)
             }
         };
-        for (lod, material) in resources.iter() {
-            result.push(ModelPrimitive {
-                lod: Arc::clone(lod),
-                material: Arc::clone(material),
-                node: node_index,
-            });
-        }
+        let (lod, material) = resources
+            .get(imported.source_primitive)
+            .ok_or_else(|| invalid("Missing imported primitive resource"))?;
+        result.push(ModelPrimitive {
+            lod: Arc::clone(lod),
+            material: Arc::clone(material),
+            node: imported.node,
+        });
     }
-    if result.is_empty() {
-        return Err(invalid("Model contains no primitives"));
-    }
-    Ok(Model::new(nodes, result))
+    Model::with_imported_animation(device, decoded.animation, result)
 }
 
 #[cfg(test)]

@@ -1,4 +1,6 @@
-use engine_renderer::{ModelInstanceId, RenderOutcome, Renderer, ShadowCulling, ShadowFilter};
+use engine_renderer::{
+    AnimationDemo, ModelInstanceId, RenderOutcome, Renderer, ShadowCulling, ShadowFilter,
+};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -24,8 +26,10 @@ pub struct ResonanceGame {
 
     performance_scene: Option<engine_core::scene::SceneId>,
     shadow_demo: Option<ModelInstanceId>,
+    animation_demo: Option<AnimationDemo>,
     renderer: Option<Renderer>,
     extraction: crate::render_extraction::RenderExtraction,
+    player_presentation: Option<crate::player_presentation::PlayerPresentation>,
     actions: ActionMap<GameAction>,
     input_context: InputContext,
 
@@ -53,8 +57,10 @@ impl ResonanceGame {
             demo_scene: Some(demo_scene),
             performance_scene: None,
             shadow_demo: None,
+            animation_demo: None,
             renderer: None,
             extraction: Default::default(),
+            player_presentation: None,
             actions: default_bindings(),
             input_context: InputContext::default(),
 
@@ -239,6 +245,102 @@ impl ResonanceGame {
             );
             renderer.reset_stats();
             self.last_render_report = Instant::now();
+        }
+    }
+
+    fn update_animation_demo(&mut self, dt: Duration, input: &InputState) {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        let mut changed = false;
+        if self.input_context == InputContext::Exploration {
+            let toggle = input.just_pressed(Key::I);
+            let stress = input.just_pressed(Key::U);
+            if toggle || stress {
+                let was_active = self.animation_demo.is_some();
+                let use_stress = stress
+                    && self
+                        .animation_demo
+                        .as_ref()
+                        .is_none_or(|demo| !demo.is_stress());
+                if let Some(demo) = self.animation_demo.take() {
+                    demo.despawn(renderer);
+                }
+                if stress || !was_active {
+                    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../assets/models/chapter12_humanoid.glb");
+                    match AnimationDemo::spawn(renderer, &path, use_stress) {
+                        Ok(demo) => {
+                            println!("[Animation] Loaded {} actors", demo.actor_count());
+                            self.animation_demo = Some(demo);
+                            renderer.reset_camera();
+                            renderer.move_camera([0.0, 1.0, 0.0], 3.5);
+                            renderer.move_camera([0.0, 0.0, -1.0], 5.0);
+                            self.camera_yaw = 0.0;
+                            self.camera_pitch = -15.0;
+                        }
+                        Err(error) => eprintln!("[Animation] {error}"),
+                    }
+                } else {
+                    println!("[Animation] Demo unloaded");
+                }
+                changed = true;
+            }
+            if let Some(demo) = self.animation_demo.as_mut() {
+                let result = if input.just_pressed(Key::O) {
+                    demo.toggle_pause();
+                    Some(Ok(()))
+                } else if input.just_pressed(Key::R) {
+                    demo.cycle_clip();
+                    Some(Ok(()))
+                } else if input.just_pressed(Key::T) {
+                    demo.cycle_speed();
+                    Some(Ok(()))
+                } else if input.just_pressed(Key::Y) {
+                    Some(demo.toggle_debug(renderer))
+                } else {
+                    None
+                };
+                if let Some(result) = result {
+                    changed = true;
+                    if let Err(error) = result {
+                        eprintln!("[Animation] {error}");
+                        if let Some(demo) = self.animation_demo.take() {
+                            demo.despawn(renderer);
+                        }
+                    }
+                }
+            }
+        }
+        if self.input_context == InputContext::Exploration
+            && input.just_pressed(Key::F6)
+            && let Some(demo) = self.animation_demo.as_mut()
+        {
+            demo.request_action();
+            changed = true;
+        }
+        // Start a new measurement interval before the first tick of a changed
+        // demo, so the transition request itself is included in the report.
+        if changed {
+            renderer.reset_stats();
+            self.last_render_report = Instant::now();
+        }
+        // Fixed-step client update, independent of the number of render passes.
+        if let Some(demo) = self.animation_demo.as_mut()
+            && let Err(error) = demo.update(renderer, dt)
+        {
+            eprintln!("[Animation] Update failed: {error}");
+            if let Some(demo) = self.animation_demo.take() {
+                demo.despawn(renderer);
+            }
+        }
+        // Do not discard the rejection counters if the demo failed above.
+        if self.input_context == InputContext::Exploration
+            && input.just_pressed(Key::F7)
+            && let Some(demo) = self.animation_demo.as_ref()
+            && let Err(error) = demo.report_first_actor(renderer)
+        {
+            eprintln!("[Animation inspector] {error}");
         }
     }
 
@@ -546,6 +648,58 @@ impl ResonanceGame {
                 );
             }
         }
+        if let Some(frame) = stats.last_skinning() {
+            let totals = stats.skinning_totals();
+            let bounds = stats.skinning_bounds();
+            println!(
+                "[Skinning] bounded={}/{} main_draws={} shadow_draws={} main_triangles={} shadow_triangles={} palette_writes={} palette_bytes={}",
+                frame.bounded,
+                frame.candidates,
+                frame.main_draws,
+                frame.shadow_draws,
+                frame.main_triangles,
+                frame.shadow_triangles,
+                frame.palette_writes,
+                frame.palette_bytes
+            );
+            println!(
+                "[Skinning interval] {} frames | {} active shadow frames | {} palette writes | {} bytes | {:.3} ms palette upload CPU | {} model bounds rebuilds | {} world bounds rebuilds | {} joint boxes | {:.3} ms bounds CPU",
+                totals.frames,
+                totals.shadow_frames,
+                totals.palette_writes,
+                totals.palette_bytes,
+                totals.palette_upload_time.as_secs_f64() * 1000.0,
+                bounds.model_rebuilds,
+                bounds.world_rebuilds,
+                bounds.joint_boxes,
+                bounds.cpu_time.as_secs_f64() * 1000.0
+            );
+        }
+        let animation = stats.animation();
+        let activity = renderer.animation_activity();
+        println!(
+            "[Animation live] controllers={} crossfades={} snapshots={} frozen={}",
+            activity.controllers, activity.crossfades, activity.snapshots, activity.frozen
+        );
+        if animation.attempts != 0 {
+            let ms = animation.cpu_time.as_secs_f64() * 1000.0;
+            println!(
+                "[Animation interval] attempts={} committed={} rejected={} pose_applications={} pose_reuses={} samples={} blends={} checks={} transitions={} interruptions={} completed_fades={} | {:.3} ms total CPU | {:.3} ms/attempt",
+                animation.attempts,
+                animation.committed,
+                animation.rejected,
+                animation.pose_applications,
+                animation.pose_reuses,
+                animation.samples,
+                animation.blends,
+                animation.compatibility_checks,
+                animation.transitions,
+                animation.interruptions,
+                animation.completed_fades,
+                ms,
+                ms / animation.attempts as f64
+            );
+        }
         let spatial = self.simulation.propagation_stats();
         let (valid, total) = renderer.world_bounds_counts();
         println!(
@@ -566,6 +720,11 @@ impl ResonanceGame {
 impl Application for ResonanceGame {
     fn on_start(&mut self) {
         println!("[Game] Resonance started");
+        println!("[Player] WASD: simulated movement and visual locomotion; arrows: free camera");
+        println!(
+            "[Animation] I: demo | U: 2/64 actors | O: pause | R: intent | T: speed | Y: skeleton/AABB"
+        );
+        println!("[Animation] F6: Wave without changing locomotion | F7: inspect first actor");
         println!("[Shadows] G: demo | H: toggle | M: depth map | J: filter | K: culling | N: LOD");
         println!("[Culling demo] C: load/unload stress scene | V: cycle culling mode");
         println!("[Batching demo] B: toggle reference/instanced rendering");
@@ -577,6 +736,7 @@ impl Application for ResonanceGame {
         self.update_demo(input);
         self.update_performance_demo(input);
         self.update_shadow_demo(input);
+        self.update_animation_demo(dt, input);
 
         let command = self.movement_command(input);
 
@@ -589,6 +749,24 @@ impl Application for ResonanceGame {
             .update(dt)
             .expect("Spatial propagation failed");
 
+        // The authoritative velocity and transform now belong to this completed tick.
+        if let (Some(renderer), Some(presentation)) =
+            (self.renderer.as_mut(), self.player_presentation.as_mut())
+        {
+            let result = self
+                .simulation
+                .player_render_items()
+                .map_err(|error| engine_renderer::RendererError::SceneInstance(error.to_string()))
+                .and_then(|players| presentation.update(renderer, &players, dt));
+            if let Err(error) = result {
+                eprintln!("[Player presentation] {error}; rendering disabled");
+                self.animation_demo = None;
+                self.renderer = None;
+                self.player_presentation = None;
+                self.extraction = Default::default();
+                self.shadow_demo = None;
+            }
+        }
         self.log_simulation_state();
     }
 
@@ -597,12 +775,15 @@ impl Application for ResonanceGame {
             return;
         };
 
-        if let Err(error) = self
-            .extraction
-            .sync(renderer, &self.simulation.render_items())
-        {
+        let mut items = self.simulation.render_items();
+        // Player instances are reconciled exclusively in the fixed update.
+        items.retain(|item| item.asset != game_simulation::PLAYER_MODEL);
+        if let Err(error) = self.extraction.sync(renderer, &items) {
             eprintln!("[Render extraction] {error}");
+            self.animation_demo = None;
             self.renderer = None;
+            self.player_presentation = None;
+            self.shadow_demo = None;
             self.extraction = Default::default();
             return;
         }
@@ -627,7 +808,10 @@ impl Application for ResonanceGame {
                 eprintln!("[Renderer] {error}");
                 eprintln!("[Renderer] Rendering disabled");
 
+                self.animation_demo = None;
                 self.renderer = None;
+                self.player_presentation = None;
+                self.shadow_demo = None;
                 self.extraction = Default::default();
                 return;
             }
@@ -643,7 +827,10 @@ impl Application for ResonanceGame {
     }
     fn on_shutdown(&mut self) {
         println!("[Game] Resonance stopped");
+        self.animation_demo = None;
         self.renderer = None;
+        self.player_presentation = None;
+        self.shadow_demo = None;
         self.extraction = Default::default();
     }
 
@@ -662,11 +849,22 @@ impl Application for ResonanceGame {
         renderer.print_info();
 
         let mut extraction = crate::render_extraction::RenderExtraction::default();
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/models/demo_pyramid.glb");
-        extraction
-            .register(&mut renderer, game_simulation::PLAYER_MODEL, &path)
-            .expect("Failed to register player model");
+        let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/models");
+        let mut player_presentation =
+            crate::player_presentation::PlayerPresentation::new(&mut renderer, &models)
+                .expect("Failed to register player presentation");
+        player_presentation
+            .update(
+                &mut renderer,
+                &self
+                    .simulation
+                    .player_render_items()
+                    .expect("Failed to extract initial players"),
+                Duration::ZERO,
+            )
+            .expect("Failed to create initial player instances");
+        // Frame the taller humanoid initially; the camera remains free-moving.
+        renderer.move_camera([0.0, 1.0, 0.0], 1.1);
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../assets/models/demo_composite.glb");
         extraction
@@ -676,7 +874,9 @@ impl Application for ResonanceGame {
             .register_performance_model(&mut renderer, game_simulation::PERFORMANCE_MODEL)
             .expect("Failed to register performance model");
         self.extraction = extraction;
+        self.player_presentation = Some(player_presentation);
         self.shadow_demo = None;
+        self.animation_demo = None;
         self.renderer = Some(renderer);
         self.last_render_report = Instant::now();
         println!("[Client] Renderer initialized");

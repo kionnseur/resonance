@@ -12,6 +12,22 @@ pub(crate) fn create_mesh_shader(device: &Device) -> ShaderModule {
     })
 }
 
+pub(crate) fn skin_shader_source() -> String {
+    [
+        MESH_SHADER_SOURCE,
+        include_str!("shaders/skinning_common.wgsl"),
+        include_str!("shaders/skinning.wgsl"),
+    ]
+    .join("\n")
+}
+
+pub(crate) fn create_skin_shader(device: &Device) -> ShaderModule {
+    device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("Resonance Skin Shader"),
+        source: ShaderSource::Wgsl(Cow::Owned(skin_shader_source())),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,5 +485,64 @@ mod tests {
             size_of::<ShadowUniform>(),
             &fields,
         );
+    }
+
+    #[test]
+    fn shadow_skin_shader_matches_transform_and_palette_contract() {
+        let source = crate::shadow_pipeline::skinned_shadow_shader_source();
+        let module = wgsl::parse_str(&source)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+        Validator::new(ValidationFlags::all(), Capabilities::default())
+            .validate(&module)
+            .expect("Skinned shadow shader validation failed");
+        assert_eq!(module.entry_points.len(), 1);
+        assert_eq!(module.entry_points[0].name, "vs_shadow_skinned");
+        assert_eq!(module.entry_points[0].stage, ShaderStage::Vertex);
+        assert_uniform_layout(
+            &module,
+            "shadow",
+            0,
+            size_of::<ShadowUniform>(),
+            &[
+                (
+                    "view_projection",
+                    offset_of!(ShadowUniform, view_projection),
+                ),
+                ("enabled", offset_of!(ShadowUniform, enabled)),
+                ("receiver_bias", offset_of!(ShadowUniform, receiver_bias)),
+                ("filter_mode", offset_of!(ShadowUniform, filter)),
+                ("padding", offset_of!(ShadowUniform, padding)),
+            ],
+        );
+        assert_uniform_layout(
+            &module,
+            "shadow_skin_transform",
+            1,
+            size_of::<TransformUniform>(),
+            &[
+                ("transform", offset_of!(TransformUniform, transform)),
+                ("normal_matrix", offset_of!(TransformUniform, normal_matrix)),
+                ("model", offset_of!(TransformUniform, model)),
+            ],
+        );
+        let palette = module
+            .global_variables
+            .iter()
+            .find_map(|(_, variable)| {
+                (variable.name.as_deref() == Some("skin_palette")).then_some(variable)
+            })
+            .unwrap();
+        let binding = palette.binding.as_ref().unwrap();
+        assert_eq!((binding.group, binding.binding), (1, 2));
+        assert_eq!(
+            palette.space,
+            naga::AddressSpace::Storage {
+                access: naga::StorageAccess::LOAD
+            }
+        );
+        let naga::TypeInner::Array { stride, .. } = &module.types[palette.ty].inner else {
+            panic!("Expected a joint palette array");
+        };
+        assert_eq!(*stride, 64);
     }
 }

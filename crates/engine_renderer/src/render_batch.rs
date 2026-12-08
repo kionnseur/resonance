@@ -59,7 +59,9 @@ impl RenderBatchBuilder {
         self.assignments.clear();
         self.lookup.clear();
 
-        if u32::try_from(selected.len()).is_err() {
+        if u32::try_from(selected.len()).is_err()
+            || selected.iter().any(|object| object.object.is_skinned())
+        {
             return false;
         }
 

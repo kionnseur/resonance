@@ -19,6 +19,14 @@ pub fn map_key(code: KeyCode) -> Option<Key> {
         KeyCode::KeyK => Key::K,
         KeyCode::KeyN => Key::N,
         KeyCode::KeyG => Key::G,
+        KeyCode::KeyI => Key::I,
+        KeyCode::KeyO => Key::O,
+        KeyCode::KeyR => Key::R,
+        KeyCode::KeyT => Key::T,
+        KeyCode::KeyU => Key::U,
+        KeyCode::KeyY => Key::Y,
+        KeyCode::F6 => Key::F6,
+        KeyCode::F7 => Key::F7,
         KeyCode::KeyE => Key::E,
         KeyCode::KeyF => Key::F,
         KeyCode::KeyP => Key::P,
@@ -48,5 +56,26 @@ pub fn map_mouse_button(button: WinitMouseButton) -> MouseButton {
         WinitMouseButton::Back => MouseButton::Back,
         WinitMouseButton::Forward => MouseButton::Forward,
         WinitMouseButton::Other(id) => MouseButton::Other(id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn animation_demo_keys_are_mapped() {
+        for (physical, logical) in [
+            (KeyCode::KeyI, Key::I),
+            (KeyCode::KeyO, Key::O),
+            (KeyCode::KeyR, Key::R),
+            (KeyCode::KeyT, Key::T),
+            (KeyCode::KeyU, Key::U),
+            (KeyCode::KeyY, Key::Y),
+            (KeyCode::F6, Key::F6),
+            (KeyCode::F7, Key::F7),
+        ] {
+            assert_eq!(map_key(physical), Some(logical));
+        }
     }
 }

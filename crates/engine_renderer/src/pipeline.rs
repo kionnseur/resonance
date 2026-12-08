@@ -26,7 +26,7 @@ pub(crate) fn create_mesh_pipeline(
             material_layout,
             shadow_layout,
         ],
-        false,
+        "vs_main",
     )
 }
 
@@ -49,8 +49,17 @@ pub(crate) fn create_instanced_pipeline(
             material_layout,
             shadow_layout,
         ],
-        true,
+        "vs_instanced",
     )
+}
+
+pub(crate) fn create_skinned_pipeline(
+    device: &Device,
+    shader: &ShaderModule,
+    surface_format: TextureFormat,
+    layouts: [&wgpu::BindGroupLayout; 4],
+) -> RenderPipeline {
+    create_pipeline(device, shader, surface_format, layouts, "vs_skinned")
 }
 
 fn create_pipeline(
@@ -58,22 +67,18 @@ fn create_pipeline(
     shader: &ShaderModule,
     surface_format: TextureFormat,
     layouts: [&wgpu::BindGroupLayout; 4],
-    instanced: bool,
+    entry_point: &str,
 ) -> RenderPipeline {
     let reference_buffers = [Some(Vertex::LAYOUT)];
     let instanced_buffers = [Some(Vertex::LAYOUT), Some(InstanceData::LAYOUT)];
-    let (label, entry_point, buffers) = if instanced {
-        (
-            "Resonance Instanced Pipeline",
-            "vs_instanced",
-            instanced_buffers.as_slice(),
-        )
-    } else {
-        (
-            "Resonance Mesh Pipeline",
-            "vs_main",
-            reference_buffers.as_slice(),
-        )
+    let skin_buffers = [
+        Some(Vertex::LAYOUT),
+        Some(crate::animation::SkinVertex::LAYOUT),
+    ];
+    let (label, buffers) = match entry_point {
+        "vs_instanced" => ("Resonance Instanced Pipeline", instanced_buffers.as_slice()),
+        "vs_skinned" => ("Resonance Skinned Pipeline", skin_buffers.as_slice()),
+        _ => ("Resonance Mesh Pipeline", reference_buffers.as_slice()),
     };
     let color_targets = [Some(ColorTargetState {
         format: surface_format,

@@ -1,3 +1,6 @@
+use crate::animation::{
+    AnimationController, AnimationPlayer, ControllerInputs, ImportedAnimation, Pose, Skeleton,
+};
 use crate::bounds::Aabb;
 use crate::camera::Camera;
 use crate::demo_scene::create_demo_scene;
@@ -17,16 +20,22 @@ use crate::sampler::SamplerConfig;
 use crate::shadow::{ShadowDrawOptions, ShadowPass};
 use crate::uniform::{CameraBinding, CameraUniform, TransformBinding, TransformUniform};
 
-use crate::pipeline::{create_instanced_pipeline, create_mesh_pipeline};
+use crate::pipeline::{create_instanced_pipeline, create_mesh_pipeline, create_skinned_pipeline};
 use crate::shader::create_mesh_shader;
 use glam::{Mat4, Quat, Vec3};
-use std::{borrow::Borrow, collections::BTreeMap, path::Path, time::Instant};
+use std::{
+    borrow::Borrow,
+    collections::BTreeMap,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use crate::RenderOutcome;
 use crate::surface::{ResizeAction, resize_action};
 use crate::{
-    LodStats, RenderStats, ShadowBias, ShadowBinding, ShadowCamera, ShadowCulling, ShadowFilter,
-    ShadowMap, ShadowStats, ShadowVolume, SubmissionPath, SubmissionStats, VisibilityStats,
+    AnimationActivity, LodStats, RenderStats, ShadowBias, ShadowBinding, ShadowCamera,
+    ShadowCulling, ShadowFilter, ShadowMap, ShadowStats, ShadowVolume, SkinningStats,
+    SubmissionPath, SubmissionStats, VisibilityStats,
 };
 use std::sync::Arc;
 use wgpu::CurrentSurfaceTexture;
@@ -59,6 +68,9 @@ pub struct Renderer {
     mesh_shader: wgpu::ShaderModule,
     mesh_pipeline: wgpu::RenderPipeline,
     instanced_pipeline: Option<wgpu::RenderPipeline>,
+    skin_pipeline: Option<wgpu::RenderPipeline>,
+    skin_shader: Option<wgpu::ShaderModule>,
+    skin_layout: Option<wgpu::BindGroupLayout>,
     camera_layout: Option<wgpu::BindGroupLayout>,
     camera_binding: Option<CameraBinding>,
     instancing_enabled: bool,
@@ -214,6 +226,33 @@ impl Renderer {
             disabled_shadows.sampling_layout(),
         );
 
+        let skin_layout = (crate::skinning::supported(&device.limits())
+            && adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::VERTEX_STORAGE))
+        .then(|| crate::skinning::create_layout(&device));
+        let skin_shader = skin_layout
+            .as_ref()
+            .map(|_| crate::shader::create_skin_shader(&device));
+        let skin_pipeline =
+            skin_layout
+                .as_ref()
+                .zip(skin_shader.as_ref())
+                .map(|(layout, shader)| {
+                    create_skinned_pipeline(
+                        &device,
+                        shader,
+                        config.format,
+                        [
+                            layout,
+                            &lighting_layout,
+                            &material_layout,
+                            disabled_shadows.sampling_layout(),
+                        ],
+                    )
+                });
+
         let camera_layout = InstanceData::is_supported(&device.limits())
             .then(|| CameraUniform::create_layout(&device));
         let instanced_pipeline = camera_layout.as_ref().map(|layout| {
@@ -249,6 +288,9 @@ impl Renderer {
             mesh_shader,
             mesh_pipeline,
             instanced_pipeline,
+            skin_pipeline,
+            skin_shader,
+            skin_layout,
             camera_layout,
             camera_binding,
             instancing_enabled: true,
@@ -329,6 +371,31 @@ impl Renderer {
         self.register_model(Arc::new(model))
     }
 
+    /// Internal box resource for the client-only animation demonstration.
+    pub(crate) fn load_animation_demo_box(
+        &mut self,
+        marker: bool,
+    ) -> Result<ModelId, RendererError> {
+        let model = crate::demo_scene::create_animation_demo_box(
+            &self.device,
+            &self.queue,
+            &self.material_layout,
+            &mut self.resource_cache,
+            marker,
+        );
+        self.register_model(Arc::new(model))
+    }
+
+    pub(crate) fn set_demo_marker(&mut self, id: ModelInstanceId) {
+        if let Some(instance) = self.instances.get_mut(&id) {
+            instance.casts_shadows = false;
+        }
+    }
+
+    pub(crate) fn animation_demo_bounds(&self, id: ModelInstanceId) -> Option<Aabb> {
+        self.instances.get(&id)?.world_aabb()
+    }
+
     /// Spawn a client-side shadow demonstration without changing simulation state.
     pub fn spawn_shadow_demo(&mut self) -> Result<ModelInstanceId, RendererError> {
         let model = crate::demo_scene::create_shadow_demo(
@@ -345,6 +412,139 @@ impl Renderer {
 
     pub fn model_nodes(&self, model: ModelId) -> Option<&[ModelNode]> {
         self.models.get(&model).map(|model| model.nodes())
+    }
+
+    /// Share the immutable hierarchy with an independent CPU pose or skin.
+    pub fn model_skeleton(&self, model: ModelId) -> Option<Arc<Skeleton>> {
+        self.models
+            .get(&model)
+            .map(|model| Arc::clone(model.skeleton()))
+    }
+
+    /// Imported clips, skin mappings and CPU influence streams, if this is a glTF model.
+    pub fn model_animation(&self, model: ModelId) -> Option<Arc<ImportedAnimation>> {
+        self.models.get(&model)?.imported_animation().cloned()
+    }
+
+    /// Borrow the current model-space pose of a live instance.
+    pub fn instance_pose(&self, id: ModelInstanceId) -> Option<&Pose> {
+        self.instances.get(&id).map(ModelInstance::pose)
+    }
+
+    /// Read the controller owned by a live instance, if one is attached.
+    pub fn instance_controller(&self, id: ModelInstanceId) -> Option<&AnimationController> {
+        self.instances.get(&id)?.controller()
+    }
+
+    /// Transfer one controller to one instance, applying its initial pose.
+    /// Manual pose and legacy player writes are rejected until explicit detach.
+    /// The passed controller is consumed, including on failure.
+    pub fn attach_instance_controller(
+        &mut self,
+        id: ModelInstanceId,
+        controller: AnimationController,
+    ) -> Result<(), RendererError> {
+        let instance = self
+            .instances
+            .get_mut(&id)
+            .ok_or_else(|| RendererError::SceneInstance("Unknown instance ID".into()))?;
+        instance.attach_controller(controller)?;
+        self.stats
+            .record_skinning_bounds(instance.take_bounds_work());
+        Ok(())
+    }
+
+    /// Relinquish controller authority without resetting the current pose.
+    /// An existing instance without a controller returns None.
+    pub fn detach_instance_controller(
+        &mut self,
+        id: ModelInstanceId,
+    ) -> Result<Option<AnimationController>, RendererError> {
+        let instance = self
+            .instances
+            .get_mut(&id)
+            .ok_or_else(|| RendererError::SceneInstance("Unknown instance ID".into()))?;
+        Ok(instance.detach_controller())
+    }
+
+    /// Apply a batch of inputs and evaluate exactly one controller update.
+    /// Call from the fixed client update. The renderer never advances a
+    /// controller from a render pass. Failure leaves the previous instance and
+    /// controller untouched, including input values and pending triggers.
+    /// Inputs supplied only in a failed batch must be submitted again by the caller.
+    pub fn advance_instance_controller(
+        &mut self,
+        id: ModelInstanceId,
+        delta: Duration,
+        inputs: ControllerInputs<'_>,
+    ) -> Result<(), RendererError> {
+        let start = Instant::now();
+        let result = if let Some(instance) = self.instances.get_mut(&id) {
+            let result = instance.advance_controller(delta, inputs);
+            if result.is_ok() {
+                self.stats
+                    .record_skinning_bounds(instance.take_bounds_work());
+            }
+            result
+        } else {
+            Err(RendererError::SceneInstance("Unknown instance ID".into()))
+        };
+        self.stats
+            .record_animation(result.as_ref().ok().copied(), start.elapsed());
+        result.map(|_| ())
+    }
+
+    /// Apply a complete pose atomically, retaining meshes, bindings and LOD history.
+    /// A pose must belong to this model's exact shared skeleton. An attached
+    /// controller is the sole pose authority until explicitly detached.
+    pub fn set_instance_pose(
+        &mut self,
+        id: ModelInstanceId,
+        pose: Pose,
+    ) -> Result<(), RendererError> {
+        let instance = self
+            .instances
+            .get_mut(&id)
+            .ok_or_else(|| RendererError::SceneInstance("Unknown instance ID".into()))?;
+        instance.set_pose(pose)?;
+        self.stats
+            .record_skinning_bounds(instance.take_bounds_work());
+        Ok(())
+    }
+
+    /// Advance a caller-owned animation clock and apply its pose together.
+    /// Call once per client update, not once per render pass.
+    pub fn advance_instance_animation(
+        &mut self,
+        id: ModelInstanceId,
+        player: &mut AnimationPlayer,
+        delta: Duration,
+    ) -> Result<(), RendererError> {
+        let instance = self
+            .instances
+            .get_mut(&id)
+            .ok_or_else(|| RendererError::SceneInstance("Unknown instance ID".into()))?;
+        instance.update_animation(player, |candidate| candidate.advance(delta))?;
+        self.stats
+            .record_skinning_bounds(instance.take_bounds_work());
+        Ok(())
+    }
+
+    /// Seek and apply the pose without committing a failed clock update.
+    pub fn seek_instance_animation(
+        &mut self,
+        id: ModelInstanceId,
+        player: &mut AnimationPlayer,
+        seconds: f64,
+    ) -> Result<(), RendererError> {
+        let instance = self
+            .instances
+            .get_mut(&id)
+            .ok_or_else(|| RendererError::SceneInstance("Unknown instance ID".into()))?;
+        instance.update_animation(player, |candidate| candidate.seek(seconds))?;
+        self.stats
+            .record_skinning_bounds(instance.take_bounds_work());
+        Ok(())
     }
 
     /// Remove the resource registration. Existing instances keep their Arc alive.
@@ -365,16 +565,36 @@ impl Renderer {
             .next_instance_id
             .checked_add(1)
             .ok_or_else(|| RendererError::SceneInstance("Instance ID space exhausted".into()))?;
-        let instance = ModelInstance::new(
-            &self.device,
-            &self.transform_layout,
-            Arc::clone(model),
-            root,
-        )?;
+        let mut instance = if model
+            .imported_animation()
+            .is_some_and(|data| data.has_skinning())
+        {
+            ModelInstance::with_skin_layout(
+                &self.device,
+                &self.transform_layout,
+                self.skin_layout.as_ref(),
+                Arc::clone(model),
+                root,
+            )?
+        } else {
+            ModelInstance::new(
+                &self.device,
+                &self.transform_layout,
+                Arc::clone(model),
+                root,
+            )?
+        };
         let id = ModelInstanceId(self.next_instance_id);
+        self.stats
+            .record_skinning_bounds(instance.take_bounds_work());
         self.instances.insert(id, instance);
         self.next_instance_id = next;
         Ok(id)
+    }
+
+    /// Whether this device can render skinned models with the main pipeline.
+    pub fn supports_gpu_skinning(&self) -> bool {
+        self.skin_pipeline.is_some()
     }
 
     /// Update the affine world matrix without recreating GPU resources.
@@ -383,10 +603,14 @@ impl Renderer {
         id: ModelInstanceId,
         root: Mat4,
     ) -> Result<(), RendererError> {
-        self.instances
+        let instance = self
+            .instances
             .get_mut(&id)
-            .ok_or_else(|| RendererError::SceneInstance("Unknown instance ID".into()))?
-            .set_root(root)
+            .ok_or_else(|| RendererError::SceneInstance("Unknown instance ID".into()))?;
+        instance.set_root(root)?;
+        self.stats
+            .record_skinning_bounds(instance.take_bounds_work());
+        Ok(())
     }
 
     /// Replace the local pose of a node in just this instance.
@@ -396,14 +620,35 @@ impl Renderer {
         node: usize,
         local: Mat4,
     ) -> Result<(), RendererError> {
-        self.instances
+        let instance = self
+            .instances
             .get_mut(&id)
-            .ok_or_else(|| RendererError::SceneInstance("Unknown instance ID".into()))?
-            .set_node_local(node, local)
+            .ok_or_else(|| RendererError::SceneInstance("Unknown instance ID".into()))?;
+        instance.set_node_local(node, local)?;
+        self.stats
+            .record_skinning_bounds(instance.take_bounds_work());
+        Ok(())
     }
 
     pub fn despawn_model_instance(&mut self, id: ModelInstanceId) -> bool {
         self.instances.remove(&id).is_some()
+    }
+
+    /// Inspect live controllers without advancing or sampling any animation.
+    pub fn animation_activity(&self) -> AnimationActivity {
+        let mut activity = AnimationActivity::default();
+        for controller in self
+            .instances
+            .values()
+            .filter_map(ModelInstance::controller)
+        {
+            let animation = controller.animation();
+            activity.controllers += 1;
+            activity.crossfades += u64::from(animation.is_transitioning());
+            activity.snapshots += u64::from(animation.uses_snapshot());
+            activity.frozen += u64::from(animation.is_paused() || animation.speed() == 0.0);
+        }
+        activity
     }
 
     pub fn model_instance_count(&self) -> usize {
@@ -534,7 +779,8 @@ impl Renderer {
         self.lod_enabled
     }
 
-    /// Prepare a CPU-only batch preview using the current camera and culling mode.
+    /// Prepare a CPU-only static batch preview using the current camera and culling mode.
+    /// Skinned primitives use individual draws and are excluded.
     /// Predict LOD choices without advancing persistent selection history.
     /// Returns (batch count, instance count), or None if draw ranges overflow.
     /// Does not submit GPU work or change the recorded frame statistics.
@@ -558,6 +804,7 @@ impl Renderer {
             &mut stats,
         )
         .into_iter()
+        .filter(|object| !object.is_skinned())
         .map(|object| {
             let level = if self.lod_enabled {
                 object.preview_lod(view_projection, self.config.width, self.config.height)
@@ -630,6 +877,7 @@ impl Renderer {
                 &camera,
                 resolution,
                 self.disabled_shadows.sampling_layout(),
+                self.skin_layout.as_ref(),
                 self.shadow_bias,
             )?);
         }
@@ -763,6 +1011,23 @@ impl Renderer {
             .resize(&self.device, self.config.width, self.config.height);
         if let Some(pipeline) = new_pipeline {
             self.mesh_pipeline = pipeline;
+            self.skin_pipeline = self
+                .skin_layout
+                .as_ref()
+                .zip(self.skin_shader.as_ref())
+                .map(|(layout, shader)| {
+                    create_skinned_pipeline(
+                        &self.device,
+                        shader,
+                        self.config.format,
+                        [
+                            layout,
+                            &self.lighting_layout,
+                            &self.material_layout,
+                            self.disabled_shadows.sampling_layout(),
+                        ],
+                    )
+                });
             self.shadow_debug_pipeline = crate::shadow_debug::create_pipeline(
                 &self.device,
                 self.config.format,
@@ -1022,6 +1287,31 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Frame Command Encoder"),
             });
+        // Upload each changed palette once, before either render pass.
+        let palette_start = Instant::now();
+        let (mut palette_writes, mut palette_bytes) = (0, 0);
+        for instance in self.instances.values_mut() {
+            let (writes, bytes) = instance.upload_palettes(&self.queue);
+            palette_writes += writes;
+            palette_bytes += bytes;
+        }
+        let palette_time = palette_start.elapsed();
+        let mut skinning_stats = SkinningStats {
+            palette_writes,
+            palette_bytes,
+            palette_upload_time: palette_time,
+            ..Default::default()
+        };
+        for object in self
+            .instances
+            .values()
+            .flat_map(|instance| instance.objects())
+        {
+            if object.is_skinned() {
+                skinning_stats.candidates += 1;
+                skinning_stats.bounded += u64::from(object.world_bounds().is_some());
+            }
+        }
         // Record light-space depth before borrowing the scene mutably for main LOD.
         // Every persistent primitive is a candidate, even outside the camera frustum.
         let mut shadow_stats = ShadowStats::default();
@@ -1044,11 +1334,13 @@ impl Renderer {
                 self.objects.iter(),
                 self.instances
                     .values()
+                    .filter(|instance| instance.casts_shadows)
                     .map(|instance| (instance.world_aabb(), instance.objects().iter())),
                 self.shadow_culling == ShadowCulling::Hierarchical,
                 frustum,
                 &mut shadow_visibility,
             );
+            // Missing animated bounds remain conservative candidates.
             shadow_visibility.selected = visible.len() as u64;
             shadow_visibility.selection_time = selection_start.elapsed();
             let lod_start = Instant::now();
@@ -1070,6 +1362,13 @@ impl Renderer {
                     selected
                 })
                 .collect();
+            skinning_stats.shadow_frames = 1;
+            for object in &selected {
+                if object.object.is_skinned() {
+                    skinning_stats.shadow_draws += 1;
+                    skinning_stats.shadow_triangles += u64::from(object.mesh().index_count()) / 3;
+                }
+            }
             shadow_stats.lod.selection_time = lod_start.elapsed();
             shadow_stats.resolution = resolution;
             shadow_stats.submission = shadows.record(
@@ -1139,9 +1438,21 @@ impl Renderer {
             &mut lod_stats,
         );
         lod_stats.selection_time = lod_start.elapsed();
+        let (skinned_objects, visible_objects): (Vec<_>, Vec<_>) = visible_objects
+            .into_iter()
+            .partition(|object| object.object.is_skinned());
+
+        skinning_stats.main_draws = skinned_objects.len() as u64;
+        skinning_stats.main_triangles = skinned_objects
+            .iter()
+            .map(|object| u64::from(object.mesh().index_count()) / 3)
+            .sum();
 
         // 6. Count and time the writes scheduled for this frame only.
         let mut submission = SubmissionStats::default();
+        submission.gpu_writes += palette_writes;
+        submission.uploaded_bytes += palette_bytes;
+        submission.upload_time += palette_time;
         let lighting_start = Instant::now();
         self.lighting_binding.update(
             &self.queue,
@@ -1191,11 +1502,11 @@ impl Renderer {
             None
         };
 
-        submission.path = if visible_objects.is_empty() {
+        submission.path = if visible_objects.is_empty() && skinned_objects.is_empty() {
             SubmissionPath::Empty
         } else if instanced.is_some() {
             SubmissionPath::Instanced
-        } else if self.instancing_enabled {
+        } else if self.instancing_enabled && !visible_objects.is_empty() {
             SubmissionPath::Fallback
         } else {
             SubmissionPath::Reference
@@ -1213,6 +1524,11 @@ impl Renderer {
                 visibility.uniform_uploads += 1;
                 submission.uploaded_bytes += std::mem::size_of::<TransformUniform>() as u64;
             }
+        }
+        for object in &skinned_objects {
+            object.object.update_uniform(&self.queue, view_projection);
+            visibility.uniform_uploads += 1;
+            submission.uploaded_bytes += std::mem::size_of::<TransformUniform>() as u64;
         }
         submission.gpu_writes += visibility.uniform_uploads;
         submission.upload_time += transform_start.elapsed();
@@ -1281,6 +1597,22 @@ impl Renderer {
                     visibility.draw_calls += 1;
                 }
             }
+            if !skinned_objects.is_empty() {
+                let pipeline = self
+                    .skin_pipeline
+                    .as_ref()
+                    .expect("skinned instances require a pipeline");
+                render_pass.set_pipeline(pipeline);
+                render_pass.set_bind_group(1, self.lighting_binding.bind_group(), &[]);
+                render_pass.set_bind_group(3, shadow_group, &[]);
+                for object in &skinned_objects {
+                    render_pass.set_bind_group(0, object.object.bind_group(), &[]);
+                    render_pass.set_bind_group(2, object.object.material_bind_group(), &[]);
+                    object.object.bind_skin_stream(&mut render_pass);
+                    object.mesh().draw(&mut render_pass);
+                    visibility.draw_calls += 1;
+                }
+            }
         }
 
         submission.recording_time = recording_start.elapsed();
@@ -1288,6 +1620,7 @@ impl Renderer {
 
         // Release scene references before any surface reconfiguration.
         drop(visible_objects);
+        drop(skinned_objects);
 
         if self.shadow_debug && shadow_stats.enabled {
             let start = Instant::now();
@@ -1314,6 +1647,7 @@ impl Renderer {
         self.stats.record_submission(submission);
         self.stats.record_lod(lod_stats);
         self.stats.record_shadow(shadow_stats);
+        self.stats.record_skinning(skinning_stats);
 
         // 10. Handle a suboptimal surface.
 

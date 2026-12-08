@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::RenderOutcome;
+use crate::{RenderOutcome, animation::AnimationWork};
 
 /// Work recorded for one presented frame, or accumulated across frames.
 /// Counts refer to render objects, not triangles or visible pixels.
@@ -191,6 +191,106 @@ pub struct ShadowTotals {
     pub debug_time: Duration,
 }
 
+/// Skinning measurements for presented frames. Palette payloads are already
+/// included in main submission totals; these counters are a breakdown, not extra work.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SkinningStats {
+    pub frames: u64,
+    pub shadow_frames: u64,
+    pub candidates: u64,
+    pub bounded: u64,
+    pub main_draws: u64,
+    pub shadow_draws: u64,
+    pub main_triangles: u64,
+    pub shadow_triangles: u64,
+    pub palette_writes: u64,
+    pub palette_bytes: u64,
+    pub palette_upload_time: Duration,
+}
+
+impl SkinningStats {
+    fn accumulate(&mut self, frame: Self) {
+        self.frames += frame.frames;
+        self.shadow_frames += frame.shadow_frames;
+        self.candidates += frame.candidates;
+        self.bounded += frame.bounded;
+        self.main_draws += frame.main_draws;
+        self.shadow_draws += frame.shadow_draws;
+        self.main_triangles += frame.main_triangles;
+        self.shadow_triangles += frame.shadow_triangles;
+        self.palette_writes += frame.palette_writes;
+        self.palette_bytes += frame.palette_bytes;
+        self.palette_upload_time += frame.palette_upload_time;
+    }
+}
+
+/// Successful CPU bounds updates since reset, independently of presentation.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SkinningBoundsStats {
+    pub model_rebuilds: u64,
+    pub world_rebuilds: u64,
+    pub joint_boxes: u64,
+    pub cpu_time: Duration,
+}
+
+impl SkinningBoundsStats {
+    pub(crate) fn accumulate(&mut self, work: Self) {
+        self.model_rebuilds += work.model_rebuilds;
+        self.world_rebuilds += work.world_rebuilds;
+        self.joint_boxes += work.joint_boxes;
+        self.cpu_time += work.cpu_time;
+    }
+}
+
+/// Live counts at the time of inspection, independent of the report interval.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AnimationActivity {
+    pub controllers: u64,
+    pub crossfades: u64,
+    pub snapshots: u64,
+    /// Explicit pause or zero global speed (may still accept a state entry).
+    pub frozen: u64,
+}
+
+/// Fixed-update work since reset. Work counts include only committed updates;
+/// CPU time includes failed attempts. Attachment and legacy players are excluded.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AnimationStats {
+    pub attempts: u64,
+    pub committed: u64,
+    pub rejected: u64,
+    pub pose_applications: u64,
+    pub pose_reuses: u64,
+    pub samples: u64,
+    /// Calls to the blend function, including rounded endpoint weights.
+    pub blends: u64,
+    pub compatibility_checks: u64,
+    pub transitions: u64,
+    pub interruptions: u64,
+    pub completed_fades: u64,
+    pub cpu_time: Duration,
+}
+
+impl AnimationStats {
+    fn record(&mut self, result: Option<(AnimationWork, bool)>, elapsed: Duration) {
+        self.attempts += 1;
+        self.cpu_time += elapsed;
+        if let Some((work, changed)) = result {
+            self.committed += 1;
+            self.pose_applications += u64::from(changed);
+            self.pose_reuses += u64::from(!changed);
+            self.samples += work.samples;
+            self.blends += work.blends;
+            self.compatibility_checks += work.compatibility_checks;
+            self.transitions += work.transitions;
+            self.interruptions += work.interruptions;
+            self.completed_fades += work.completed_fades;
+        } else {
+            self.rejected += 1;
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct RenderStats {
     attempts: u64,
@@ -210,9 +310,47 @@ pub struct RenderStats {
     lod_totals: LodStats,
     last_shadow: Option<ShadowStats>,
     shadow_totals: ShadowTotals,
+    last_skinning: Option<SkinningStats>,
+    skinning_totals: SkinningStats,
+    skinning_bounds: SkinningBoundsStats,
+    animation: AnimationStats,
 }
 
 impl RenderStats {
+    pub fn animation(&self) -> AnimationStats {
+        self.animation
+    }
+
+    pub(crate) fn record_animation(
+        &mut self,
+        result: Option<(AnimationWork, bool)>,
+        elapsed: Duration,
+    ) {
+        self.animation.record(result, elapsed);
+    }
+
+    pub(crate) fn record_skinning(&mut self, mut frame: SkinningStats) {
+        frame.frames = 1;
+        self.skinning_totals.accumulate(frame);
+        self.last_skinning = Some(frame);
+    }
+
+    pub fn last_skinning(&self) -> Option<SkinningStats> {
+        self.last_skinning
+    }
+
+    pub fn skinning_totals(&self) -> SkinningStats {
+        self.skinning_totals
+    }
+
+    pub fn skinning_bounds(&self) -> SkinningBoundsStats {
+        self.skinning_bounds
+    }
+
+    pub(crate) fn record_skinning_bounds(&mut self, work: SkinningBoundsStats) {
+        self.skinning_bounds.accumulate(work);
+    }
+
     pub(crate) fn record_shadow(&mut self, mut frame: ShadowStats) {
         if frame.enabled {
             frame.lod.frames = 1;
@@ -377,6 +515,81 @@ mod tests {
     use super::*;
 
     const DT: Duration = Duration::from_millis(2);
+
+    #[test]
+    fn animation_interval_records_commits_rejections_and_reuses_independently() {
+        let mut stats = RenderStats::default();
+        stats.record_animation(
+            Some((
+                AnimationWork {
+                    samples: 3,
+                    blends: 1,
+                    compatibility_checks: 2,
+                    transitions: 1,
+                    ..Default::default()
+                },
+                true,
+            )),
+            DT,
+        );
+        stats.record_animation(Some((AnimationWork::default(), false)), DT);
+        stats.record_animation(None, DT);
+        stats.record(RenderOutcome::Skipped, DT);
+        let animation = stats.animation();
+        assert_eq!(animation.attempts, 3);
+        assert_eq!(animation.committed, 2);
+        assert_eq!(animation.rejected, 1);
+        assert_eq!(animation.pose_applications, 1);
+        assert_eq!(animation.pose_reuses, 1);
+        assert_eq!(animation.samples, 3);
+        assert_eq!(animation.blends, 1);
+        assert_eq!(animation.compatibility_checks, 2);
+        assert_eq!(animation.transitions, 1);
+        assert_eq!(animation.cpu_time, DT * 3);
+        assert_eq!(stats.attempts(), 1);
+        stats.reset();
+        assert_eq!(stats.animation(), AnimationStats::default());
+    }
+
+    #[test]
+    fn skinning_frame_and_update_stats_are_independent() {
+        let mut stats = RenderStats::default();
+        stats.record_skinning_bounds(SkinningBoundsStats {
+            model_rebuilds: 2,
+            world_rebuilds: 2,
+            joint_boxes: 4,
+            cpu_time: DT,
+        });
+        stats.record(RenderOutcome::Skipped, DT);
+        assert!(stats.last_skinning().is_none());
+        assert_eq!(stats.skinning_bounds().model_rebuilds, 2);
+        stats.record_skinning(SkinningStats {
+            candidates: 3,
+            bounded: 2,
+            main_draws: 1,
+            shadow_draws: 2,
+            shadow_frames: 1,
+            palette_writes: 1,
+            palette_bytes: 128,
+            ..Default::default()
+        });
+        stats.record(RenderOutcome::Presented, DT);
+        stats.record(RenderOutcome::Skipped, DT);
+        assert_eq!(stats.last_skinning().unwrap().palette_bytes, 128);
+        stats.record_skinning(SkinningStats::default());
+        stats.record(RenderOutcome::Presented, DT);
+        assert_eq!(stats.last_skinning().unwrap().candidates, 0);
+        assert_eq!(stats.skinning_totals().frames, 2);
+        assert_eq!(stats.skinning_totals().shadow_frames, 1);
+        assert_eq!(stats.skinning_totals().main_draws, 1);
+        assert_eq!(stats.skinning_totals().shadow_draws, 2);
+        assert_eq!(stats.skinning_totals().palette_bytes, 128);
+        assert_eq!(stats.submission_totals().uploaded_bytes, 0);
+        stats.reset();
+        assert_eq!(stats.skinning_bounds().joint_boxes, 0);
+        assert_eq!(stats.skinning_totals().frames, 0);
+        assert!(stats.last_skinning().is_none());
+    }
 
     #[test]
     fn empty_stats_have_no_measurements() {

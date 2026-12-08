@@ -311,6 +311,7 @@ fn shadow_pixels_offscreen_caster_pcf_and_empty_pass() {
             &light,
             64,
             disabled.sampling_layout(),
+            None,
             ShadowBias::ZERO,
         )
         .unwrap();

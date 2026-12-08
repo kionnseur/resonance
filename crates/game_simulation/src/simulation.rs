@@ -19,7 +19,10 @@ use crate::SimulationConfig;
 use crate::components::{MovementIntent, MovementSpeed};
 use crate::systems::player_movement_system;
 
-use crate::{Player, PlayerCommand, PlayerId, PlayerSnapshot, SimulationError, WorldSnapshot};
+use crate::{
+    Player, PlayerCommand, PlayerId, PlayerRenderItem, PlayerSnapshot, SimulationError,
+    WorldSnapshot,
+};
 
 pub struct GameSimulation {
     tick: Tick,
@@ -225,6 +228,35 @@ impl GameSimulation {
 
     pub fn scenes(&self) -> &SceneRegistry {
         &self.scenes
+    }
+
+    /// Read player appearance, world transform and velocity together after propagation.
+    /// Sorting gives presentation a stable player order independent of HashMap order.
+    pub fn player_render_items(&self) -> Result<Vec<PlayerRenderItem>, SimulationError> {
+        let mut items = Vec::with_capacity(self.players.len());
+        for (&id, &entity) in &self.players {
+            let missing = |_| SimulationError::MissingPlayerComponents(id);
+            let appearance = self
+                .world
+                .get::<&ModelAppearance>(entity)
+                .map_err(missing)?;
+            let transform = *self
+                .world
+                .get::<&GlobalTransform>(entity)
+                .map_err(missing)?;
+            let velocity = *self.world.get::<&Velocity>(entity).map_err(missing)?;
+            items.push(PlayerRenderItem {
+                id,
+                item: RenderItem {
+                    entity,
+                    asset: appearance.0,
+                    transform,
+                },
+                velocity,
+            });
+        }
+        items.sort_unstable_by_key(|item| item.id);
+        Ok(items)
     }
 
     pub fn render_items(&self) -> Vec<RenderItem> {

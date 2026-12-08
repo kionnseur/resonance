@@ -32,27 +32,39 @@ impl TransformBinding {
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Transform Bind Group Layout"),
 
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-
-                visibility: wgpu::ShaderStages::VERTEX,
-
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-
-                    has_dynamic_offset: false,
-
-                    min_binding_size: wgpu::BufferSize::new(
-                        std::mem::size_of::<TransformUniform>() as u64,
-                    ),
-                },
-
-                count: None,
-            }],
+            entries: &[Self::layout_entry()],
         })
     }
 
+    pub(crate) fn layout_entry() -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+
+            visibility: wgpu::ShaderStages::VERTEX,
+
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+
+                has_dynamic_offset: false,
+
+                min_binding_size: wgpu::BufferSize::new(
+                    std::mem::size_of::<TransformUniform>() as u64
+                ),
+            },
+
+            count: None,
+        }
+    }
+
     pub(crate) fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Self {
+        Self::with_palette(device, layout, None)
+    }
+
+    pub(crate) fn with_palette(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        palette: Option<&wgpu::Buffer>,
+    ) -> Self {
         let uniform = TransformUniform::new(Mat4::IDENTITY, Mat4::IDENTITY, Mat4::IDENTITY);
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Transform Uniform Buffer"),
@@ -62,16 +74,20 @@ impl TransformBinding {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
+        let mut entries = vec![wgpu::BindGroupEntry {
+            binding: 0,
+            resource: buffer.as_entire_binding(),
+        }];
+        if let Some(palette) = palette {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 2,
+                resource: palette.as_entire_binding(),
+            });
+        }
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Transform Bind Group"),
-
             layout,
-
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-
-                resource: buffer.as_entire_binding(),
-            }],
+            entries: &entries,
         });
 
         Self { buffer, bind_group }

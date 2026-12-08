@@ -323,7 +323,7 @@ pub(crate) fn create_performance_model(
             node: 3,
         },
     ];
-    Model::new(nodes, primitives)
+    Model::new(nodes, primitives).expect("Valid procedural model hierarchy")
 }
 
 /// Client-only demonstration; the root owns a floor and several opaque casters.
@@ -413,5 +413,46 @@ pub(crate) fn create_shadow_demo(
             node,
         });
     }
-    Model::new(nodes, primitives)
+    Model::new(nodes, primitives).expect("Valid procedural model hierarchy")
+}
+
+/// Shared unit cube for the animation stage or its world-space diagnostics.
+pub(crate) fn create_animation_demo_box(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    cache: &mut ResourceCache,
+    marker: bool,
+) -> Model {
+    let mesh = cache
+        .cuboid_mesh(device, 1.0, 1.0, 1.0)
+        .expect("Valid unit cube");
+    let texture = cache.white_texture(device, queue);
+    let sampler = cache.get_sampler(device, SamplerConfig::default());
+    let material = if marker {
+        Material {
+            base_color: [1.0, 0.8, 0.08],
+            ..Material::UNLIT
+        }
+    } else {
+        Material {
+            base_color: [0.35, 0.39, 0.45],
+            ..Material::MATTE
+        }
+    };
+    Model::new(
+        vec![ModelNode {
+            source_index: 0,
+            parent: None,
+            local: Mat4::IDENTITY,
+        }],
+        vec![ModelPrimitive {
+            lod: Arc::new(LodChain::single(mesh)),
+            material: Arc::new(MaterialBinding::new(
+                device, layout, material, &texture, &sampler,
+            )),
+            node: 0,
+        }],
+    )
+    .expect("Valid demo box")
 }

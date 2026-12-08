@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use engine_core::ecs::Entity;
 use engine_core::representation::{ModelAssetId, RenderItem};
 use engine_core::spatial::GlobalTransform;
-use engine_renderer::{ModelId, ModelInstanceId, Renderer, RendererError};
+use engine_renderer::animation::{AnimationController, StateMachine};
+use engine_renderer::{ModelId, ModelInstanceId, Renderer, RendererError, humanoid_machine};
 
 struct Binding {
     asset: ModelAssetId,
@@ -16,6 +18,7 @@ struct Binding {
 #[derive(Default)]
 pub(crate) struct RenderExtraction {
     models: HashMap<ModelAssetId, ModelId>,
+    machines: HashMap<ModelAssetId, Arc<StateMachine>>,
     instances: HashMap<Entity, Binding>,
 }
 
@@ -31,6 +34,44 @@ impl RenderExtraction {
             entry.insert(model);
         }
         Ok(())
+    }
+
+    /// Register the authored humanoid and one shared graph before any spawn.
+    pub(crate) fn register_humanoid(
+        &mut self,
+        renderer: &mut Renderer,
+        asset: ModelAssetId,
+        path: &Path,
+    ) -> Result<Arc<StateMachine>, RendererError> {
+        if let Some(machine) = self.machines.get(&asset) {
+            return Ok(Arc::clone(machine));
+        }
+        if self.models.contains_key(&asset) {
+            return Err(RendererError::SceneInstance(
+                "Asset already registered without a graph".into(),
+            ));
+        }
+        let model = renderer.load_model(path)?;
+        let result = renderer
+            .model_animation(model)
+            .filter(|data| data.has_skinning())
+            .ok_or_else(|| RendererError::SceneInstance("Expected a skinned humanoid".into()))
+            .and_then(|data| humanoid_machine(data.clips()));
+        match result {
+            Ok(machine) => {
+                self.models.insert(asset, model);
+                self.machines.insert(asset, Arc::clone(&machine));
+                Ok(machine)
+            }
+            Err(error) => {
+                renderer.unload_model(model);
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn instance(&self, entity: Entity) -> Option<ModelInstanceId> {
+        self.instances.get(&entity).map(|binding| binding.instance)
     }
 
     /// Register the built-in composite without changing the file-based asset path.
@@ -80,6 +121,17 @@ impl RenderExtraction {
             // Allocate the replacement before dropping the old instance.
             let instance =
                 renderer.spawn_model_instance(self.models[&item.asset], item.transform.matrix())?;
+            if let Some(machine) = self.machines.get(&item.asset) {
+                let result = AnimationController::new(Arc::clone(machine))
+                    .map_err(RendererError::from)
+                    .and_then(|controller| {
+                        renderer.attach_instance_controller(instance, controller)
+                    });
+                if let Err(error) = result {
+                    renderer.despawn_model_instance(instance);
+                    return Err(error);
+                }
+            }
             let old = self.instances.insert(
                 item.entity,
                 Binding {

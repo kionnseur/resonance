@@ -6,7 +6,11 @@ use crate::instance_buffer::InstanceBuffer;
 use crate::instance_data::InstanceData;
 use crate::render_batch::RenderBatchBuilder;
 use crate::render_object::SelectedRenderObject;
-use crate::shadow_pipeline::{create_shadow_pipeline, create_shadow_shader};
+use crate::shadow_pipeline::{
+    create_shadow_pipeline, create_shadow_shader, create_skinned_shadow_pipeline,
+    create_skinned_shadow_shader,
+};
+use crate::uniform::TransformUniform;
 use crate::{
     ShadowBias, ShadowBinding, ShadowCamera, ShadowFilter, ShadowUniform, ShadowVolume,
     SubmissionPath, SubmissionStats, TextureError,
@@ -79,6 +83,39 @@ impl ShadowModelBinding {
     }
 }
 
+struct SkinnedShadowPipeline {
+    shader: wgpu::ShaderModule,
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+}
+
+impl SkinnedShadowPipeline {
+    fn new(
+        device: &wgpu::Device,
+        depth_layout: &wgpu::BindGroupLayout,
+        layout: &wgpu::BindGroupLayout,
+        bias: ShadowBias,
+    ) -> Self {
+        let shader = create_skinned_shadow_shader(device);
+        let pipeline = create_skinned_shadow_pipeline(device, &shader, depth_layout, layout, bias);
+        Self {
+            shader,
+            layout: layout.clone(),
+            pipeline,
+        }
+    }
+
+    fn set_bias(
+        &mut self,
+        device: &wgpu::Device,
+        depth_layout: &wgpu::BindGroupLayout,
+        bias: ShadowBias,
+    ) {
+        self.pipeline =
+            create_skinned_shadow_pipeline(device, &self.shader, depth_layout, &self.layout, bias);
+    }
+}
+
 /// Owns the depth-only pipelines and all pass-specific mutable GPU data.
 /// Nothing here writes into main-camera uniforms or the main instance stream.
 pub(crate) struct ShadowPass {
@@ -88,6 +125,7 @@ pub(crate) struct ShadowPass {
     bias: ShadowBias,
     reference_pipeline: wgpu::RenderPipeline,
     instanced_pipeline: Option<wgpu::RenderPipeline>,
+    skinned_pipeline: Option<SkinnedShadowPipeline>,
     model_layout: wgpu::BindGroupLayout,
     model_bindings: Vec<ShadowModelBinding>,
     batch_builder: RenderBatchBuilder,
@@ -100,6 +138,7 @@ impl ShadowPass {
         camera: &ShadowCamera,
         resolution: u32,
         sampling_layout: &wgpu::BindGroupLayout,
+        skin_layout: Option<&wgpu::BindGroupLayout>,
         bias: ShadowBias,
     ) -> Result<Self, TextureError> {
         let binding =
@@ -115,6 +154,8 @@ impl ShadowPass {
         );
         let instanced_pipeline = InstanceData::is_supported(&device.limits())
             .then(|| create_shadow_pipeline(device, &shader, binding.depth_layout(), None, bias));
+        let skinned_pipeline = skin_layout
+            .map(|layout| SkinnedShadowPipeline::new(device, binding.depth_layout(), layout, bias));
         Ok(Self {
             binding,
             volume: camera.volume(),
@@ -122,6 +163,7 @@ impl ShadowPass {
             bias,
             reference_pipeline,
             instanced_pipeline,
+            skinned_pipeline,
             model_layout,
             model_bindings: Vec::new(),
             batch_builder: RenderBatchBuilder::default(),
@@ -150,6 +192,9 @@ impl ShadowPass {
                     bias,
                 ));
             }
+            if let Some(skinned) = &mut self.skinned_pipeline {
+                skinned.set_bias(device, self.binding.depth_layout(), bias);
+            }
         }
         self.bias = bias;
     }
@@ -174,10 +219,14 @@ impl ShadowPass {
             ..Default::default()
         };
         let batch_start = Instant::now();
+        let (skinned, rigid): (Vec<_>, Vec<_>) = selected
+            .iter()
+            .copied()
+            .partition(|object| object.object.is_skinned());
         let built = options.instancing_enabled
-            && !selected.is_empty()
+            && !rigid.is_empty()
             && self.instanced_pipeline.is_some()
-            && self.batch_builder.rebuild_shadows(selected);
+            && self.batch_builder.rebuild_shadows(&rigid);
         stats.batch_build_time = batch_start.elapsed();
         let upload_start = Instant::now();
         let old_capacity = self.instance_buffer.capacity();
@@ -206,21 +255,21 @@ impl ShadowPass {
         if instanced.is_none() {
             stats.path = if selected.is_empty() {
                 SubmissionPath::Empty
-            } else if options.instancing_enabled {
+            } else if options.instancing_enabled && !rigid.is_empty() {
                 SubmissionPath::Fallback
             } else {
                 SubmissionPath::Reference
             };
             stats.buffer_allocations +=
-                selected.len().saturating_sub(self.model_bindings.len()) as u64;
-            stats.gpu_writes += selected.len() as u64;
+                rigid.len().saturating_sub(self.model_bindings.len()) as u64;
+            stats.gpu_writes += rigid.len() as u64;
             stats.uploaded_bytes +=
-                selected.len() as u64 * std::mem::size_of::<ShadowModelUniform>() as u64;
-            while self.model_bindings.len() < selected.len() {
+                rigid.len() as u64 * std::mem::size_of::<ShadowModelUniform>() as u64;
+            while self.model_bindings.len() < rigid.len() {
                 self.model_bindings
                     .push(ShadowModelBinding::new(device, &self.model_layout));
             }
-            for (object, binding) in selected.iter().zip(&self.model_bindings) {
+            for (object, binding) in rigid.iter().zip(&self.model_bindings) {
                 binding.update(queue, object.object.render_matrices().0);
             }
         }
@@ -230,8 +279,16 @@ impl ShadowPass {
             stats.batches = self.batch_builder.batches().len() as u64;
             stats.draw_calls = stats.batches;
         } else {
-            stats.draw_calls = selected.len() as u64;
+            stats.draw_calls = rigid.len() as u64;
         }
+        // Palettes are uploaded by the renderer before either pass, never here.
+        for object in &skinned {
+            object.object.update_shadow_skin_uniform(queue);
+        }
+        stats.draw_calls += skinned.len() as u64;
+        stats.gpu_writes += skinned.len() as u64;
+        stats.uploaded_bytes +=
+            skinned.len() as u64 * std::mem::size_of::<TransformUniform>() as u64;
         stats.upload_time += upload_start.elapsed();
         let recording_start = Instant::now();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -254,15 +311,29 @@ impl ShadowPass {
             pass.set_bind_group(0, self.binding.depth_bind_group(), &[]);
             pass.set_vertex_buffer(1, buffer.slice(..));
             for batch in self.batch_builder.batches() {
-                selected[batch.representative]
+                rigid[batch.representative]
                     .mesh()
                     .draw_instanced(&mut pass, batch.instances.clone());
             }
         } else {
             pass.set_pipeline(&self.reference_pipeline);
             pass.set_bind_group(0, self.binding.depth_bind_group(), &[]);
-            for (object, binding) in selected.iter().zip(&self.model_bindings) {
+            for (object, binding) in rigid.iter().zip(&self.model_bindings) {
                 pass.set_bind_group(1, &binding.group, &[]);
+                object.mesh().draw(&mut pass);
+            }
+        }
+        if !skinned.is_empty() {
+            let pipeline = &self
+                .skinned_pipeline
+                .as_ref()
+                .expect("skinned instances require a shadow skin pipeline")
+                .pipeline;
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, self.binding.depth_bind_group(), &[]);
+            for object in &skinned {
+                pass.set_bind_group(1, object.object.shadow_skin_group(), &[]);
+                object.object.bind_skin_stream(&mut pass);
                 object.mesh().draw(&mut pass);
             }
         }

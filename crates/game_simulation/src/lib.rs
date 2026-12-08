@@ -15,7 +15,7 @@ pub use config::{DEFAULT_TICKS_PER_SECOND, MAX_PLAYERS, MIN_PLAYERS, SimulationC
 pub use error::SimulationError;
 pub use player::{Player, PlayerId};
 pub use simulation::GameSimulation;
-pub use snapshot::{PlayerSnapshot, WorldSnapshot};
+pub use snapshot::{PlayerRenderItem, PlayerSnapshot, WorldSnapshot};
 
 /// Logical asset key shared by simulation and client.
 pub const PLAYER_MODEL: engine_core::representation::ModelAssetId =

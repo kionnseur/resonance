@@ -816,3 +816,60 @@ fn movement_is_consistent_across_tick_rates() {
         assert_eq!(simulation.tick().value(), u64::from(frequency));
     }
 }
+
+#[test]
+fn player_presentation_extraction_matches_completed_tick_and_is_sorted() {
+    let mut simulation = GameSimulation::with_player_limit(2);
+    let second = spawn(&mut simulation, 20);
+    let first = spawn(&mut simulation, 10);
+    simulation.load_demo_scene().unwrap();
+    move_player(&mut simulation, first, 1.0, -1.0);
+    advance(&mut simulation, 1);
+    let before = simulation.snapshot().unwrap();
+    let items = simulation.player_render_items().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].id, first);
+    assert_eq!(items[1].id, second);
+    let general = simulation.render_items();
+    assert!(general.len() > items.len());
+    for (item, snapshot) in items.iter().zip(&before.players) {
+        assert_eq!(item.id, snapshot.id);
+        assert_eq!(item.velocity, snapshot.velocity);
+        assert_eq!(item.item.asset, game_simulation::PLAYER_MODEL);
+        let position = item.item.transform.translation();
+        assert_eq!(
+            (position.x, position.y, position.z),
+            (
+                snapshot.position.x,
+                snapshot.position.y,
+                snapshot.position.z
+            )
+        );
+        assert!(general.contains(&item.item));
+    }
+    assert_close(
+        items[0].velocity.x.hypot(items[0].velocity.z),
+        MOVEMENT_SPEED,
+    );
+    assert_eq!(items[1].velocity, Velocity::default());
+    assert_eq!(simulation.snapshot().unwrap(), before);
+}
+
+#[test]
+fn player_presentation_extraction_drops_stale_entity_on_respawn() {
+    let mut simulation = GameSimulation::with_player_limit(2);
+    let id = spawn(&mut simulation, 7);
+    let other = spawn(&mut simulation, 8);
+    let initial = simulation.player_render_items().unwrap();
+    move_player(&mut simulation, id, 1.0, 0.0);
+    advance(&mut simulation, 1);
+    simulation.despawn_player(id).unwrap();
+    let remaining = simulation.player_render_items().unwrap();
+    assert_eq!(remaining, vec![initial[1]]);
+    assert_eq!(remaining[0].id, other);
+    spawn(&mut simulation, id.id());
+    let respawned = simulation.player_render_items().unwrap();
+    assert_ne!(respawned[0].item.entity, initial[0].item.entity);
+    assert_eq!(respawned[0].velocity, Velocity::default());
+    assert_eq!(respawned[1], initial[1]);
+}
