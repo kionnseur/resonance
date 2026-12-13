@@ -1804,207 +1804,287 @@ fn imported_skin_uses_independent_gpu_palettes() {
             "An empty pass must clear animated shadows"
         );
 
-        // Chapter 13.I: use the same validated fixture, but produce the pose
-        // through a real controller in the middle of a crossfade.
+        // Preserve the historical clip crossfade and exercise the same pixel
+        // references with a genuine two-clip tree as the crossfade target.
         use crate::animation::{
-            AnimationController, AnimationState, Condition, ControllerInputs, ParameterDefinition,
-            ParameterId, ParameterValue, PlaybackMode, StateId, StateMachine, StateTransition,
-            TransitionConfig,
+            AnimationClip, AnimationController, AnimationSource, AnimationState, AnimationTrack,
+            BlendTree1D, BlendTreeNode, BlendTreeWeights, Condition, ControllerInputs,
+            Interpolation, ParameterDefinition, ParameterId, ParameterValue, PlaybackMode, StateId,
+            StateMachine, StateTransition, TrackValues, TransitionConfig,
         };
         let clip = &animation.clips()[0];
         let trigger = ParameterId(0);
-        let machine = Arc::new(
-            StateMachine::new(
-                vec![
-                    AnimationState {
-                        name: "Rest".into(),
-                        clip: Arc::clone(clip),
-                        mode: PlaybackMode::Once,
-                        speed: 0.0,
-                    },
-                    AnimationState {
-                        name: "Move".into(),
-                        clip: Arc::clone(clip),
-                        mode: PlaybackMode::Once,
-                        speed: 1.0,
-                    },
-                ],
-                vec![ParameterDefinition {
-                    name: "move".into(),
-                    default: ParameterValue::Trigger(false),
-                }],
-                vec![StateTransition {
-                    from: StateId(0),
-                    to: StateId(1),
-                    priority: 1,
-                    conditions: vec![Condition::Trigger(trigger)],
-                    config: TransitionConfig {
-                        duration: std::time::Duration::from_secs(2),
-                        ..TransitionConfig::default()
-                    },
-                }],
-                StateId(0),
+        let blend_parameter = ParameterId(1);
+        // The fixture contains one authored clip. Derive a constant clip from
+        // its first keys without adding an asset or changing its skeleton.
+        let rest_tracks = clip
+            .tracks()
+            .iter()
+            .map(|track| {
+                let values = match track.values() {
+                    TrackValues::Translation(v) => TrackValues::Translation(vec![v[0]; 2]),
+                    TrackValues::Rotation(v) => TrackValues::Rotation(vec![v[0]; 2]),
+                    TrackValues::Scale(v) => TrackValues::Scale(vec![v[0]; 2]),
+                };
+                AnimationTrack::new(track.node(), vec![0.0, 2.0], values, Interpolation::Step)
+                    .unwrap()
+            })
+            .collect();
+        let rest = Arc::new(
+            AnimationClip::new(
+                Arc::clone(clip.skeleton()),
+                Some("Fixture rest".into()),
+                rest_tracks,
             )
             .unwrap(),
         );
-        a.attach_controller(AnimationController::new(machine).unwrap())
-            .unwrap();
-        let (work, changed) = a
-            .advance_controller(
-                std::time::Duration::from_secs(1),
-                ControllerInputs {
-                    parameters: &[(trigger, ParameterValue::Trigger(true))],
-                    ..ControllerInputs::default()
-                },
+        for composite in [false, true] {
+            let (target_source, target_mode, expected_target) = if composite {
+                let tree = Arc::new(
+                    BlendTree1D::new(vec![
+                        BlendTreeNode {
+                            position: 0.0,
+                            clip: Arc::clone(&rest),
+                        },
+                        BlendTreeNode {
+                            position: 1.0,
+                            clip: Arc::clone(clip),
+                        },
+                    ])
+                    .unwrap(),
+                );
+                let expected_target = crate::animation::blend_poses(
+                    &rest.sample(1.0).unwrap(),
+                    &clip.sample(1.0).unwrap(),
+                    0.5,
+                )
+                .unwrap();
+                (
+                    AnimationSource::BlendTree1D {
+                        tree,
+                        parameter: blend_parameter,
+                    },
+                    PlaybackMode::Loop,
+                    expected_target,
+                )
+            } else {
+                (
+                    AnimationSource::Clip(Arc::clone(clip)),
+                    PlaybackMode::Once,
+                    clip.sample(1.0).unwrap(),
+                )
+            };
+            let machine = Arc::new(
+                StateMachine::new(
+                    vec![
+                        AnimationState {
+                            name: "Rest".into(),
+                            source: AnimationSource::Clip(Arc::clone(clip)),
+                            mode: PlaybackMode::Once,
+                            speed: 0.0,
+                        },
+                        AnimationState {
+                            name: "Move".into(),
+                            source: target_source,
+                            mode: target_mode,
+                            speed: 1.0,
+                        },
+                    ],
+                    vec![
+                        ParameterDefinition {
+                            name: "move".into(),
+                            default: ParameterValue::Trigger(false),
+                        },
+                        ParameterDefinition {
+                            name: "blend".into(),
+                            default: ParameterValue::Float(0.5),
+                        },
+                    ],
+                    vec![StateTransition {
+                        from: StateId(0),
+                        to: StateId(1),
+                        priority: 1,
+                        conditions: vec![Condition::Trigger(trigger)],
+                        config: TransitionConfig {
+                            duration: std::time::Duration::from_secs(2),
+                            ..TransitionConfig::default()
+                        },
+                    }],
+                    StateId(0),
+                )
+                .unwrap(),
+            );
+            a.attach_controller(AnimationController::new(machine).unwrap())
+                .unwrap();
+            let (work, changed) = a
+                .advance_controller(
+                    std::time::Duration::from_secs(1),
+                    ControllerInputs {
+                        parameters: &[(trigger, ParameterValue::Trigger(true))],
+                        ..ControllerInputs::default()
+                    },
+                )
+                .unwrap();
+            assert!(changed);
+            assert_eq!(work.tree_blends, if composite { 2 } else { 0 });
+            assert_eq!(work.blends - work.tree_blends, 1);
+            assert_eq!(a.controller().unwrap().animation().progress(), 0.5);
+            assert_eq!(a.pose().globals(), a.controller().unwrap().pose().globals());
+            let expected_pose =
+                crate::animation::blend_poses(&clip.sample(0.0).unwrap(), &expected_target, 0.5)
+                    .unwrap();
+            assert!(
+                a.pose()
+                    .globals()
+                    .iter()
+                    .zip(expected_pose.globals())
+                    .all(|(a, b)| a.abs_diff_eq(*b, 1e-5))
+            );
+            assert!(a.upload_palettes(&queue).0 > 0);
+            assert_eq!(b.upload_palettes(&queue), (0, 0));
+            let cpu_blend = reference(&a, root);
+            let actual_main = render_resolved_pixels(
+                &device,
+                &queue,
+                &pipeline,
+                &lighting,
+                &shadows,
+                &[a.objects()[index].selected(0)],
+                None,
             )
-            .unwrap();
-        assert!(changed);
-        assert_eq!(work.blends, 1);
-        assert_eq!(a.controller().unwrap().animation().progress(), 0.5);
-        assert_eq!(a.pose().globals(), a.controller().unwrap().pose().globals());
-        let expected_pose = crate::animation::blend_poses(
-            &clip.sample(0.0).unwrap(),
-            &clip.sample(1.0).unwrap(),
-            0.5,
-        )
-        .unwrap();
-        assert!(
-            a.pose()
-                .globals()
-                .iter()
-                .zip(expected_pose.globals())
-                .all(|(a, b)| a.abs_diff_eq(*b, 1e-5))
-        );
-        assert!(a.upload_palettes(&queue).0 > 0);
-        assert_eq!(b.upload_palettes(&queue), (0, 0));
-        let cpu_blend = reference(&a, root);
-        let actual_main = render_resolved_pixels(
-            &device,
-            &queue,
-            &pipeline,
-            &lighting,
-            &shadows,
-            &[a.objects()[index].selected(0)],
-            None,
-        )
-        .await;
-        let expected_main = render_resolved_pixels(
-            &device,
-            &queue,
-            &static_pipeline,
-            &lighting,
-            &shadows,
-            &[cpu_blend.selected(0)],
-            None,
-        )
-        .await;
-        assert!(
-            expected_main
+            .await;
+            let expected_main = render_resolved_pixels(
+                &device,
+                &queue,
+                &static_pipeline,
+                &lighting,
+                &shadows,
+                &[cpu_blend.selected(0)],
+                None,
+            )
+            .await;
+            assert!(
+                expected_main
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|pixel| *pixel != [255, 0, 255, 255])
+            );
+            let differences = actual_main
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .any(|pixel| *pixel != [255, 0, 255, 255])
-        );
-        let differences = actual_main
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(expected_main.as_chunks::<4>().0.iter())
-            .filter(|(a, b)| a.iter().zip(*b).any(|(&x, &y)| x.abs_diff(y) > 2))
-            .count();
-        assert!(
-            differences <= 12,
-            "Blended main pass differs at {differences} pixels"
-        );
-        let mut reference_encoder = device.create_command_encoder(&Default::default());
-        depth.record(
-            &device,
-            &queue,
-            &mut reference_encoder,
-            &light,
-            &[cpu_blend.selected(0)],
-            ShadowDrawOptions {
-                instancing_enabled: false,
-                filter: ShadowFilter::Hard,
-            },
-        );
-        let expected_shadow = render_resolved_pixels_in_encoder(
-            (&device, &queue, reference_encoder),
-            &static_pipeline,
-            &lighting,
-            &depth.binding,
-            &receivers,
-            None,
-        )
-        .await;
-        assert_ne!(
-            expected_shadow, baseline,
-            "Blended CPU reference must cast a visible shadow"
-        );
-        let mut actual_encoder = device.create_command_encoder(&Default::default());
-        depth.record(
-            &device,
-            &queue,
-            &mut actual_encoder,
-            &light,
-            &[a.objects()[index].selected(0)],
-            ShadowDrawOptions {
-                instancing_enabled: true,
-                filter: ShadowFilter::Hard,
-            },
-        );
-        let actual_shadow = render_resolved_pixels_in_encoder(
-            (&device, &queue, actual_encoder),
-            &static_pipeline,
-            &lighting,
-            &depth.binding,
-            &receivers,
-            None,
-        )
-        .await;
-        let differences = actual_shadow
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(expected_shadow.as_chunks::<4>().0.iter())
-            .filter(|(a, b)| a.iter().zip(*b).any(|(&x, &y)| x.abs_diff(y) > 2))
-            .count();
-        assert!(
-            differences <= 12,
-            "Blended shadow pass differs at {differences} pixels"
-        );
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let selected = [a.objects()[index].selected(0)];
-        depth.record(
-            &device,
-            &queue,
-            &mut encoder,
-            &light,
-            &selected,
-            ShadowDrawOptions {
-                instancing_enabled: true,
-                filter: ShadowFilter::Hard,
-            },
-        );
-        let both_passes = render_resolved_pixels_in_encoder(
-            (&device, &queue, encoder),
-            &pipeline,
-            &lighting,
-            &depth.binding,
-            &selected,
-            None,
-        )
-        .await;
-        assert!(
-            both_passes
+                .zip(expected_main.as_chunks::<4>().0.iter())
+                .filter(|(a, b)| a.iter().zip(*b).any(|(&x, &y)| x.abs_diff(y) > 2))
+                .count();
+            assert!(
+                differences <= 12,
+                "Blended main pass differs at {differences} pixels"
+            );
+            let mut reference_encoder = device.create_command_encoder(&Default::default());
+            depth.record(
+                &device,
+                &queue,
+                &mut reference_encoder,
+                &light,
+                &[cpu_blend.selected(0)],
+                ShadowDrawOptions {
+                    instancing_enabled: false,
+                    filter: ShadowFilter::Hard,
+                },
+            );
+            let expected_shadow = render_resolved_pixels_in_encoder(
+                (&device, &queue, reference_encoder),
+                &static_pipeline,
+                &lighting,
+                &depth.binding,
+                &receivers,
+                None,
+            )
+            .await;
+            assert_ne!(
+                expected_shadow, baseline,
+                "Blended CPU reference must cast a visible shadow"
+            );
+            let mut actual_encoder = device.create_command_encoder(&Default::default());
+            depth.record(
+                &device,
+                &queue,
+                &mut actual_encoder,
+                &light,
+                &[a.objects()[index].selected(0)],
+                ShadowDrawOptions {
+                    instancing_enabled: true,
+                    filter: ShadowFilter::Hard,
+                },
+            );
+            let actual_shadow = render_resolved_pixels_in_encoder(
+                (&device, &queue, actual_encoder),
+                &static_pipeline,
+                &lighting,
+                &depth.binding,
+                &receivers,
+                None,
+            )
+            .await;
+            let differences = actual_shadow
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .any(|pixel| *pixel != [255, 0, 255, 255])
-        );
-        assert_eq!(a.upload_palettes(&queue), (0, 0));
-        assert_eq!(a.controller().unwrap().animation().target().time(), 1.0);
-        assert!(a.detach_controller().is_some());
+                .zip(expected_shadow.as_chunks::<4>().0.iter())
+                .filter(|(a, b)| a.iter().zip(*b).any(|(&x, &y)| x.abs_diff(y) > 2))
+                .count();
+            assert!(
+                differences <= 12,
+                "Blended shadow pass differs at {differences} pixels"
+            );
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let selected = [a.objects()[index].selected(0)];
+            depth.record(
+                &device,
+                &queue,
+                &mut encoder,
+                &light,
+                &selected,
+                ShadowDrawOptions {
+                    instancing_enabled: true,
+                    filter: ShadowFilter::Hard,
+                },
+            );
+            let both_passes = render_resolved_pixels_in_encoder(
+                (&device, &queue, encoder),
+                &pipeline,
+                &lighting,
+                &depth.binding,
+                &selected,
+                None,
+            )
+            .await;
+            assert!(
+                both_passes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|pixel| *pixel != [255, 0, 255, 255])
+            );
+            assert_eq!(a.upload_palettes(&queue), (0, 0));
+            let target = a.controller().unwrap().animation().target();
+            if composite {
+                let runtime = target.tree_runtime().unwrap();
+                assert_eq!(runtime.phase(), 0.5);
+                assert_eq!(
+                    runtime.weights(),
+                    BlendTreeWeights::Pair {
+                        left: 0,
+                        right: 1,
+                        alpha: 0.5
+                    }
+                );
+            } else {
+                assert_eq!(target.player().unwrap().time(), 1.0);
+            }
+            assert!(a.detach_controller().is_some());
+        }
 
         // The real selector must keep camera and light visibility independent.
         // Move the entire model out of the camera's identity clip volume.

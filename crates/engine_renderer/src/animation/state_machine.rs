@@ -1,6 +1,9 @@
 use std::{collections::HashSet, sync::Arc};
 
-use super::{AnimationClip, AnimationError, AnimationPlayer, PlaybackMode, TransitionConfig};
+use super::{
+    AnimationError, AnimationPlayer, AnimationSource, AnimationSourceRuntime, BlendTreeRuntime,
+    PlaybackMode, TransitionConfig,
+};
 
 /// Index into the state list of a particular machine definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -41,17 +44,46 @@ pub struct ParameterDefinition {
 #[derive(Debug, Clone)]
 pub struct AnimationState {
     pub name: String,
-    pub clip: Arc<AnimationClip>,
+    pub source: AnimationSource,
     pub mode: PlaybackMode,
     /// Individual playback rate applied on entry, independent of fade speed.
     pub speed: f64,
 }
 
 impl AnimationState {
-    pub(super) fn player(&self) -> Result<AnimationPlayer, AnimationError> {
-        let mut player = AnimationPlayer::new(Arc::clone(&self.clip), self.mode);
-        player.set_speed(self.speed)?;
-        Ok(player)
+    /// Instantiate the authored source using the caller's current parameters.
+    pub fn instantiate(
+        &self,
+        values: &[ParameterValue],
+    ) -> Result<AnimationSourceRuntime, AnimationError> {
+        self.source.instantiate(self.mode, self.speed, values)
+    }
+
+    // Clip entry is sampled by the transition at the selected phase, not twice.
+    pub(super) fn instantiate_entry(
+        &self,
+        values: &[ParameterValue],
+        phase: f64,
+    ) -> Result<AnimationSourceRuntime, AnimationError> {
+        match &self.source {
+            AnimationSource::Clip(clip) => {
+                let mut player = AnimationPlayer::new(Arc::clone(clip), self.mode);
+                player.set_speed(self.speed)?;
+                Ok(AnimationSourceRuntime::Clip(player))
+            }
+            AnimationSource::BlendTree1D { tree, parameter } => {
+                let mut runtime = BlendTreeRuntime::new_at_phase(
+                    Arc::clone(tree),
+                    super::source::float_value(values, *parameter)?,
+                    phase,
+                )?;
+                runtime.set_speed(self.speed)?;
+                Ok(AnimationSourceRuntime::BlendTree1D {
+                    runtime,
+                    parameter: *parameter,
+                })
+            }
+        }
     }
 }
 
@@ -171,7 +203,7 @@ impl StateMachine {
             if state.name.trim().is_empty() || !names.insert(state.name.as_str()) {
                 return Err(AnimationError::InvalidStateName { state: index });
             }
-            if !Arc::ptr_eq(first.clip.skeleton(), state.clip.skeleton()) {
+            if !Arc::ptr_eq(first.source.skeleton(), state.source.skeleton()) {
                 return Err(AnimationError::SkeletonMismatch);
             }
             if !state.speed.is_finite() || state.speed < 0.0 {
@@ -186,6 +218,9 @@ impl StateMachine {
             parameter.default.validate(ParameterId(index))?;
         }
         drop(names);
+        for state in &states {
+            state.source.validate(state.mode, &parameters)?;
+        }
         for (index, edge) in transitions.iter().enumerate() {
             for id in [edge.from, edge.to] {
                 if id.0 >= states.len() {

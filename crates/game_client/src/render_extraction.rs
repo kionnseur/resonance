@@ -6,7 +6,9 @@ use engine_core::ecs::Entity;
 use engine_core::representation::{ModelAssetId, RenderItem};
 use engine_core::spatial::GlobalTransform;
 use engine_renderer::animation::{AnimationController, StateMachine};
-use engine_renderer::{ModelId, ModelInstanceId, Renderer, RendererError, humanoid_machine};
+use engine_renderer::{
+    ModelId, ModelInstanceId, Renderer, RendererError, humanoid_locomotion_machine,
+};
 
 struct Binding {
     asset: ModelAssetId,
@@ -56,7 +58,7 @@ impl RenderExtraction {
             .model_animation(model)
             .filter(|data| data.has_skinning())
             .ok_or_else(|| RendererError::SceneInstance("Expected a skinned humanoid".into()))
-            .and_then(|data| humanoid_machine(data.clips()));
+            .and_then(|data| humanoid_locomotion_machine(data.clips()));
         match result {
             Ok(machine) => {
                 self.models.insert(asset, model);

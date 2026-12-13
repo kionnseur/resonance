@@ -7,9 +7,9 @@ use glam::{Mat4, Quat, Vec3};
 use crate::{
     ModelId, ModelInstanceId, Renderer, RendererError,
     animation::{
-        AnimationClip, AnimationController, AnimationState, Condition, ControllerInputs,
-        ParameterDefinition, ParameterId, ParameterValue, PlaybackMode, StateId, StateMachine,
-        StateTransition, TransitionConfig,
+        AnimationClip, AnimationController, AnimationSource, AnimationState, BlendTree1D,
+        BlendTreeNode, Condition, ControllerInputs, ParameterDefinition, ParameterId,
+        ParameterValue, PlaybackMode, StateId, StateMachine, StateTransition, TransitionConfig,
     },
 };
 
@@ -25,12 +25,18 @@ pub struct AnimationDemo {
     floor: Option<ModelInstanceId>,
     marker_model: Option<ModelId>,
     markers: Vec<ModelInstanceId>,
-    requested: StateId,
+    requested: usize,
     pending_action: bool,
     speed_index: usize,
     paused: bool,
     debug: bool,
 }
+
+const LOCOMOTION_SPEEDS: [f32; 3] = [0.0, 2.0, 4.0];
+pub const HUMANOID_WALK_SPEED: f32 = 4.0;
+const LOCOMOTION: StateId = StateId(0);
+const WAVE: StateId = StateId(1);
+const VELOCITY: ParameterId = ParameterId(0);
 
 const SPEEDS: [f64; 4] = [1.0, 0.5, 2.0, 0.25];
 pub(crate) const IDLE: StateId = StateId(0);
@@ -39,30 +45,36 @@ pub(crate) const ACTION: StateId = StateId(2);
 pub(crate) const MOVING: ParameterId = ParameterId(0);
 pub(crate) const ACTION_REQUESTED: ParameterId = ParameterId(1);
 
+fn named_state(
+    clips: &[Arc<AnimationClip>],
+    name: &str,
+    clip_name: &str,
+    mode: PlaybackMode,
+) -> Result<AnimationState, RendererError> {
+    let mut matches = clips.iter().filter(|clip| clip.name() == Some(clip_name));
+    let clip = matches
+        .next()
+        .ok_or_else(|| RendererError::SceneInstance(format!("Missing demo clip: {clip_name}")))?;
+    if matches.next().is_some() {
+        return Err(RendererError::SceneInstance(format!(
+            "Ambiguous demo clip: {clip_name}"
+        )));
+    }
+    Ok(AnimationState {
+        name: name.into(),
+        source: AnimationSource::Clip(Arc::clone(clip)),
+        mode,
+        speed: 1.0,
+    })
+}
+
 /// The demo graph belongs to presentation, not to the generic controller.
 /// Resolve authored clips by name, never by glTF array order.
 pub fn humanoid_machine(clips: &[Arc<AnimationClip>]) -> Result<Arc<StateMachine>, RendererError> {
-    let state = |name: &str, clip_name: &str, mode| -> Result<AnimationState, RendererError> {
-        let mut matches = clips.iter().filter(|clip| clip.name() == Some(clip_name));
-        let clip = matches.next().ok_or_else(|| {
-            RendererError::SceneInstance(format!("Missing demo clip: {clip_name}"))
-        })?;
-        if matches.next().is_some() {
-            return Err(RendererError::SceneInstance(format!(
-                "Ambiguous demo clip: {clip_name}"
-            )));
-        }
-        Ok(AnimationState {
-            name: name.into(),
-            clip: Arc::clone(clip),
-            mode,
-            speed: 1.0,
-        })
-    };
     let states = vec![
-        state("Idle", "Idle", PlaybackMode::Loop)?,
-        state("Walk", "Walk in place", PlaybackMode::Loop)?,
-        state("Action", "Wave", PlaybackMode::Once)?,
+        named_state(clips, "Idle", "Idle", PlaybackMode::Loop)?,
+        named_state(clips, "Walk", "Walk in place", PlaybackMode::Loop)?,
+        named_state(clips, "Action", "Wave", PlaybackMode::Once)?,
     ];
     let parameters = vec![
         ParameterDefinition {
@@ -128,6 +140,74 @@ pub fn humanoid_machine(clips: &[Arc<AnimationClip>]) -> Result<Arc<StateMachine
     )?))
 }
 
+/// Continuous presentation graph; the legacy graph remains available for regression tests.
+pub fn humanoid_locomotion_machine(
+    clips: &[Arc<AnimationClip>],
+) -> Result<Arc<StateMachine>, RendererError> {
+    let idle = named_state(clips, "Idle", "Idle", PlaybackMode::Loop)?;
+    let walk = named_state(clips, "Walk", "Walk in place", PlaybackMode::Loop)?;
+    let tree = Arc::new(BlendTree1D::new(vec![
+        BlendTreeNode {
+            position: 0.0,
+            clip: Arc::clone(idle.source.clip().expect("Named clip")),
+        },
+        BlendTreeNode {
+            position: HUMANOID_WALK_SPEED,
+            clip: Arc::clone(walk.source.clip().expect("Named clip")),
+        },
+    ])?);
+    let states = vec![
+        AnimationState {
+            name: "Locomotion".into(),
+            source: AnimationSource::BlendTree1D {
+                tree,
+                parameter: VELOCITY,
+            },
+            mode: PlaybackMode::Loop,
+            speed: 1.0,
+        },
+        named_state(clips, "Action", "Wave", PlaybackMode::Once)?,
+    ];
+    let parameters = vec![
+        ParameterDefinition {
+            name: "speed".into(),
+            default: ParameterValue::Float(0.0),
+        },
+        ParameterDefinition {
+            name: "action_requested".into(),
+            default: ParameterValue::Trigger(false),
+        },
+    ];
+    let transitions = vec![
+        StateTransition {
+            from: LOCOMOTION,
+            to: WAVE,
+            priority: 100,
+            conditions: vec![Condition::Trigger(ACTION_REQUESTED)],
+            config: TransitionConfig {
+                duration: Duration::from_millis(150),
+                ..TransitionConfig::default()
+            },
+        },
+        StateTransition {
+            from: WAVE,
+            to: LOCOMOTION,
+            priority: 20,
+            conditions: vec![Condition::ClipFinished],
+            config: TransitionConfig {
+                duration: Duration::from_millis(250),
+                ..TransitionConfig::default()
+            },
+        },
+    ];
+    Ok(Arc::new(StateMachine::new(
+        states,
+        parameters,
+        transitions,
+        LOCOMOTION,
+    )?))
+}
+
 fn actor_root(index: usize, stress: bool) -> Mat4 {
     let (x, z) = if stress {
         (
@@ -178,7 +258,7 @@ impl AnimationDemo {
             floor: None,
             marker_model: None,
             markers: Vec::new(),
-            requested: IDLE,
+            requested: 0,
             pending_action: false,
             speed_index: 0,
             paused: false,
@@ -207,11 +287,17 @@ impl AnimationDemo {
                 "Animation demo requires a skinned model and clips".into(),
             ));
         }
-        let machine = humanoid_machine(animation.clips())?;
+        let machine = humanoid_locomotion_machine(animation.clips())?;
         for index in 0..(if stress { 64 } else { 2 }) {
             let root = actor_root(index, stress);
             let mut controller = AnimationController::new(Arc::clone(&machine))?;
-            let time = phase(index, controller.animation().target().clip().duration());
+            let duration = controller
+                .animation()
+                .target()
+                .tree_runtime()
+                .ok_or_else(|| RendererError::SceneInstance("Expected a locomotion tree".into()))?
+                .effective_period();
+            let time = phase(index, duration);
             controller.advance(Duration::from_secs_f64(time))?;
             let id = renderer.spawn_model_instance(model, root)?;
             // Record the ID before any fallible operation so spawn rollback
@@ -263,22 +349,13 @@ impl AnimationDemo {
         println!("[Animation] speed={}", SPEEDS[self.speed_index]);
     }
 
-    /// Queue intent only. The next fixed update evaluates one edge per actor.
+    /// Cycle the three demonstration speeds without changing gameplay.
     pub fn cycle_clip(&mut self) {
-        self.requested = match self.requested {
-            IDLE => WALK,
-            WALK => ACTION,
-            _ => IDLE,
-        };
-        if self.requested == ACTION {
-            self.pending_action = true;
-        }
-        let label = match self.requested {
-            WALK => "Walk",
-            ACTION => "Action (Wave)",
-            _ => "Idle",
-        };
-        println!("[Animation] requested={label}");
+        self.requested = (self.requested + 1) % LOCOMOTION_SPEEDS.len();
+        println!(
+            "[Animation] requested locomotion={} units/s",
+            LOCOMOTION_SPEEDS[self.requested]
+        );
     }
 
     /// Queue a one-shot action independently of the current locomotion intent.
@@ -299,28 +376,44 @@ impl AnimationDemo {
         let target = animation.target();
         let source = if animation.uses_snapshot() {
             "Snapshot"
-        } else if let Some(player) = animation.source_player() {
-            player.clip().name().unwrap_or("Unnamed clip")
+        } else if let Some(runtime) = animation.source_runtime() {
+            if runtime.tree_runtime().is_some() {
+                "Blend Tree"
+            } else {
+                "Clip"
+            }
         } else {
             "None"
         };
         println!(
-            "[Animation actor 0] state={} clip={} mode={:?} time={:.3}/{:.3}s source={} source_time={:?} fade_progress={:.1}% priority={:?} paused={} global_rate={:.2} target_rate={:.2} moving={:?} trigger={:?}",
+            "[Animation actor 0] state={} source={} fade_progress={:.1}% priority={:?} paused={} global_rate={:.2} target_rate={:.2} requested_speed={:?} trigger={:?}",
             controller.machine().states()[controller.state().0].name,
-            target.clip().name().unwrap_or("Unnamed clip"),
-            target.mode(),
-            target.time(),
-            target.clip().duration(),
             source,
-            animation.source_player().map(|p| p.time()),
             animation.progress() * 100.0,
             controller.active_priority(),
             animation.is_paused(),
             animation.speed(),
             target.speed(),
-            controller.parameter(MOVING)?,
+            controller.parameter(VELOCITY)?,
             controller.parameter(ACTION_REQUESTED)?,
         );
+        if let Some(tree) = target.tree_runtime() {
+            println!(
+                "[Animation] evaluated_speed={} weights={:?} phase={:.3} period={:.3}s",
+                tree.parameter(),
+                tree.weights(),
+                tree.phase(),
+                tree.effective_period()
+            );
+        } else if let Some(player) = target.player() {
+            println!(
+                "[Animation] clip={} time={:.3}/{:.3}s mode={:?}",
+                player.clip().name().unwrap_or("Unnamed clip"),
+                player.time(),
+                player.clip().duration(),
+                player.mode()
+            );
+        }
         Ok(())
     }
 
@@ -329,7 +422,10 @@ impl AnimationDemo {
         renderer: &mut Renderer,
         delta: Duration,
     ) -> Result<(), RendererError> {
-        let mut parameters = vec![(MOVING, ParameterValue::Bool(self.requested != IDLE))];
+        let mut parameters = vec![(
+            VELOCITY,
+            ParameterValue::Float(LOCOMOTION_SPEEDS[self.requested]),
+        )];
         if self.pending_action {
             parameters.push((ACTION_REQUESTED, ParameterValue::Trigger(true)));
         }
@@ -453,20 +549,20 @@ mod tests {
             floor: None,
             marker_model: None,
             markers: Vec::new(),
-            requested: IDLE,
+            requested: 0,
             pending_action: false,
             speed_index: 0,
             paused: false,
             debug: false,
         };
         demo.request_action();
-        assert_eq!(demo.requested, IDLE);
+        assert_eq!(demo.requested, 0);
         assert!(demo.pending_action);
         demo.pending_action = false;
         demo.cycle_clip();
-        assert_eq!(demo.requested, WALK);
+        assert_eq!(demo.requested, 1);
         demo.request_action();
-        assert_eq!(demo.requested, WALK);
+        assert_eq!(demo.requested, 1);
         assert!(demo.pending_action);
         demo.request_action();
         assert!(demo.pending_action);

@@ -684,7 +684,7 @@ impl ResonanceGame {
         if animation.attempts != 0 {
             let ms = animation.cpu_time.as_secs_f64() * 1000.0;
             println!(
-                "[Animation interval] attempts={} committed={} rejected={} pose_applications={} pose_reuses={} samples={} blends={} checks={} transitions={} interruptions={} completed_fades={} | {:.3} ms total CPU | {:.3} ms/attempt",
+                "[Animation interval] attempts={} committed={} rejected={} pose_applications={} pose_reuses={} samples={} blends={} tree_blends={} crossfade_blends={} tree_cache_hits={} checks={} transitions={} interruptions={} completed_fades={} | {:.3} ms total CPU | {:.3} ms/attempt",
                 animation.attempts,
                 animation.committed,
                 animation.rejected,
@@ -692,6 +692,9 @@ impl ResonanceGame {
                 animation.pose_reuses,
                 animation.samples,
                 animation.blends,
+                animation.tree_blends,
+                animation.blends - animation.tree_blends,
+                animation.tree_cache_hits,
                 animation.compatibility_checks,
                 animation.transitions,
                 animation.interruptions,
@@ -722,7 +725,7 @@ impl Application for ResonanceGame {
         println!("[Game] Resonance started");
         println!("[Player] WASD: simulated movement and visual locomotion; arrows: free camera");
         println!(
-            "[Animation] I: demo | U: 2/64 actors | O: pause | R: intent | T: speed | Y: skeleton/AABB"
+            "[Animation] I: demo | U: 2/64 actors | O: pause | R: locomotion 0/2/4 | T: playback rate | Y: skeleton/AABB"
         );
         println!("[Animation] F6: Wave without changing locomotion | F7: inspect first actor");
         println!("[Shadows] G: demo | H: toggle | M: depth map | J: filter | K: culling | N: LOD");

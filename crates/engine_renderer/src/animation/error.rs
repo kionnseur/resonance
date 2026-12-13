@@ -27,6 +27,18 @@ pub enum AnimationError {
     },
     SkeletonMismatch,
     InvalidBlendWeight,
+    EmptyBlendTree,
+    InvalidBlendTreePosition {
+        node: usize,
+    },
+    DuplicateBlendTreePosition {
+        node: usize,
+    },
+    InvalidBlendTreeDuration {
+        node: usize,
+    },
+    InvalidBlendTreeParameter,
+    BlendTreeRequiresLoop,
     IncompatibleBlendLocal {
         node: usize,
     },
@@ -118,6 +130,21 @@ impl fmt::Display for AnimationError {
             Self::UnknownNode { node } => write!(f, "Unknown skeleton node {node}"),
             Self::SkeletonMismatch => f.write_str("Pose belongs to a different skeleton"),
             Self::InvalidBlendWeight => f.write_str("Blend weight must be finite and in [0, 1]"),
+            Self::EmptyBlendTree => f.write_str("A blend tree must contain at least one node"),
+            Self::InvalidBlendTreePosition { node } => {
+                write!(f, "Nonfinite position for input blend tree node {node}")
+            }
+            Self::DuplicateBlendTreePosition { node } => {
+                write!(f, "Duplicate position at sorted blend tree node {node}")
+            }
+            Self::InvalidBlendTreeDuration { node } => {
+                write!(
+                    f,
+                    "Invalid looping clip duration for input blend tree node {node}"
+                )
+            }
+            Self::BlendTreeRequiresLoop => f.write_str("Blend tree sources require Loop playback"),
+            Self::InvalidBlendTreeParameter => f.write_str("Blend tree parameter must be finite"),
             Self::IncompatibleBlendLocal { node } => {
                 write!(
                     f,

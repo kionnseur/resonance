@@ -1,6 +1,8 @@
 //! Validated CPU skeletal animation data. No GPU resources are owned here.
 
 mod blend;
+mod blend_tree;
+mod blend_tree_runtime;
 mod clip;
 mod controller;
 mod error;
@@ -9,11 +11,14 @@ mod player;
 mod pose;
 mod skeleton;
 mod skin;
+mod source;
 mod state_machine;
 mod track;
 mod transition;
 
 pub use blend::blend_poses;
+pub use blend_tree::{BlendTree1D, BlendTreeNode, BlendTreeWeights};
+pub use blend_tree_runtime::BlendTreeRuntime;
 pub use clip::AnimationClip;
 pub use controller::{AnimationController, ControllerInputs};
 pub use error::AnimationError;
@@ -24,6 +29,7 @@ pub use player::{AnimationPlayer, PlaybackMode};
 pub use pose::Pose;
 pub use skeleton::{LocalPose, Skeleton, SkeletonNode};
 pub use skin::{Skin, SkinJoint};
+pub use source::{AnimationSource, AnimationSourceRuntime};
 pub use state_machine::{
     AnimationState, Condition, FloatComparison, ParameterDefinition, ParameterId, ParameterValue,
     StateId, StateMachine, StateTransition,
@@ -69,7 +75,16 @@ mod clip_tests;
 mod blend_tests;
 
 #[cfg(test)]
+mod blend_tree_tests;
+
+#[cfg(test)]
+mod blend_tree_runtime_tests;
+
+#[cfg(test)]
 mod transition_tests;
 
 #[cfg(test)]
 mod controller_tests;
+
+#[cfg(test)]
+mod source_tests;

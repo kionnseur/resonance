@@ -81,11 +81,17 @@ fn assert_pose(actual: &Pose, expected: &Pose) {
 fn assert_state(actual: &AnimationTransition, expected: &AnimationTransition) {
     assert_pose(actual.pose(), expected.pose());
     assert!(Arc::ptr_eq(
-        actual.target().clip(),
-        expected.target().clip()
+        actual.target().player().unwrap().clip(),
+        expected.target().player().unwrap().clip()
     ));
-    assert_eq!(actual.target().time(), expected.target().time());
-    assert_eq!(actual.target().mode(), expected.target().mode());
+    assert_eq!(
+        actual.target().player().unwrap().time(),
+        expected.target().player().unwrap().time()
+    );
+    assert_eq!(
+        actual.target().player().unwrap().mode(),
+        expected.target().player().unwrap().mode()
+    );
     assert_eq!(actual.target().speed(), expected.target().speed());
     assert_eq!(actual.elapsed(), expected.elapsed());
     assert_eq!(actual.progress(), expected.progress());
@@ -145,13 +151,13 @@ fn live_players_advance_and_target_keeps_overshoot() {
         3.5625,
     );
     assert_eq!(transition.source_player().unwrap().time(), 1.25);
-    assert_eq!(transition.target().time(), 0.25);
+    assert_eq!(transition.target().player().unwrap().time(), 0.25);
     assert_eq!(transition.elapsed(), Some(0.25));
     assert_x(transition.advance(Duration::from_secs(1)).unwrap(), 12.5);
     assert!(!transition.is_transitioning());
     assert_eq!(transition.elapsed(), None);
     assert_eq!(transition.progress(), 1.0);
-    assert_eq!(transition.target().time(), 1.25);
+    assert_eq!(transition.target().player().unwrap().time(), 1.25);
     assert!(transition.source_player().is_none());
     assert_pose(transition.pose(), &transition.target().sample().unwrap());
     assert_x(
@@ -177,7 +183,7 @@ fn smoothstep_changes_the_pose_not_the_clock() {
         .unwrap();
     assert_x(transition.advance(Duration::from_millis(250)).unwrap(), 2.5);
     assert_eq!(transition.progress(), 0.25);
-    assert_eq!(transition.target().time(), 0.25);
+    assert_eq!(transition.target().player().unwrap().time(), 0.25);
 }
 
 #[test]
@@ -193,20 +199,20 @@ fn phase_matching_uses_previous_target_and_falls_back_to_restart() {
     };
     let mut transition = AnimationTransition::new(source).unwrap();
     transition.transition_to(target, config).unwrap();
-    assert_eq!(transition.target().time(), 1.5);
+    assert_eq!(transition.target().player().unwrap().time(), 1.5);
     transition.advance(Duration::from_millis(250)).unwrap();
     let next = player(&skeleton, 8.0, 0.0, 8.0, PlaybackMode::Loop);
     transition.transition_to(next, config).unwrap();
     assert!(transition.uses_snapshot());
-    assert_eq!(transition.target().time(), 7.0);
+    assert_eq!(transition.target().player().unwrap().time(), 7.0);
     for (duration, mode) in [(2.0, PlaybackMode::Once), (0.0, PlaybackMode::Loop)] {
         let next = player(&skeleton, duration, 1.0, 1.0, mode);
         let mut candidate = transition.clone();
         candidate.transition_to(next, config).unwrap();
-        assert_eq!(candidate.target().time(), 0.0);
+        assert_eq!(candidate.target().player().unwrap().time(), 0.0);
         let next = player(&skeleton, 4.0, 0.0, 4.0, PlaybackMode::Loop);
         candidate.transition_to(next, config).unwrap();
-        assert_eq!(candidate.target().time(), 0.0);
+        assert_eq!(candidate.target().player().unwrap().time(), 0.0);
     }
 }
 
@@ -251,7 +257,7 @@ fn immediate_switch_and_explicit_restart_work_while_paused() {
     let mut transition = AnimationTransition::new(source).unwrap();
     transition.advance(Duration::from_secs(1)).unwrap();
     transition.set_paused(true);
-    let duplicate = transition.target().clone();
+    let duplicate = transition.target().player().unwrap().clone();
     let before = transition.clone();
     assert!(
         !transition
@@ -271,7 +277,7 @@ fn immediate_switch_and_explicit_restart_work_while_paused() {
             )
             .unwrap()
     );
-    assert_eq!(transition.target().time(), 0.0);
+    assert_eq!(transition.target().player().unwrap().time(), 0.0);
     let next = player(&skeleton, 2.0, 8.0, 8.0, PlaybackMode::Once);
     transition
         .transition_to(next, linear(Duration::ZERO))
@@ -304,7 +310,7 @@ fn pause_and_global_rate_are_independent_of_individual_rates() {
     transition.advance(Duration::from_millis(250)).unwrap();
     assert_eq!(transition.elapsed(), Some(0.5));
     assert_eq!(transition.source_player().unwrap().time(), 0.25);
-    assert_eq!(transition.target().time(), 1.5);
+    assert_eq!(transition.target().player().unwrap().time(), 1.5);
     transition.set_paused(true);
     let before = transition.clone();
     transition.advance(Duration::from_secs(100)).unwrap();
@@ -329,7 +335,7 @@ fn pause_and_global_rate_are_independent_of_individual_rates() {
     transition.set_target_speed(0.0).unwrap();
     transition.advance(Duration::from_millis(250)).unwrap();
     assert_eq!(transition.elapsed(), Some(1.0));
-    assert_eq!(transition.target().time(), 1.5);
+    assert_eq!(transition.target().player().unwrap().time(), 1.5);
     assert_eq!(transition.source_player().unwrap().time(), 0.5);
 }
 
@@ -348,7 +354,7 @@ fn once_holds_end_and_zero_duration_clip_is_supported() {
     assert_eq!(transition.source_player().unwrap().time(), 0.0);
     assert_x(transition.advance(Duration::from_secs(1)).unwrap(), 5.0);
     assert_x(transition.advance(Duration::from_secs(10)).unwrap(), 5.0);
-    assert_eq!(transition.target().time(), 0.5);
+    assert_eq!(transition.target().player().unwrap().time(), 0.5);
     let next = player(&skeleton, 0.0, 9.0, 9.0, PlaybackMode::Once);
     transition
         .transition_to(next, linear(Duration::ZERO))
@@ -443,7 +449,10 @@ fn completion_does_not_evaluate_obsolete_source_and_clones_are_independent() {
     a.transition_to(target, linear(Duration::from_secs(1)))
         .unwrap();
     let mut b = a.clone();
-    assert!(Arc::ptr_eq(a.target().clip(), b.target().clip()));
+    assert!(Arc::ptr_eq(
+        a.target().player().unwrap().clip(),
+        b.target().player().unwrap().clip()
+    ));
     let before_b = b.clone();
     // Source would be singular at 1s, but its contribution is now zero.
     assert_x(a.advance(Duration::from_secs(1)).unwrap(), 1.0);
@@ -451,8 +460,8 @@ fn completion_does_not_evaluate_obsolete_source_and_clones_are_independent() {
     assert_state(&b, &before_b);
     b.advance(Duration::from_millis(250)).unwrap();
     assert!(b.is_transitioning());
-    assert_eq!(b.target().time(), 0.25);
-    assert_eq!(a.target().time(), 1.0);
+    assert_eq!(b.target().player().unwrap().time(), 0.25);
+    assert_eq!(a.target().player().unwrap().time(), 1.0);
 }
 
 #[test]
@@ -525,7 +534,7 @@ fn invalid_initial_target_and_global_blend_leave_state_unchanged() {
     // Duplicate request does not replace or reset the active fade.
     assert!(
         !transition
-            .transition_to(transition.target().clone(), config)
+            .transition_to(transition.target().player().unwrap().clone(), config)
             .unwrap()
     );
     assert_state(&transition, &before);

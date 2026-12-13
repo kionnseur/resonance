@@ -6,8 +6,8 @@ use engine_core::{
     spatial::{GlobalTransform, LocalTransform, Velocity},
 };
 use engine_renderer::{
-    Renderer, RendererError,
-    animation::{ControllerInputs, ParameterId, ParameterValue, StateId},
+    HUMANOID_WALK_SPEED, Renderer, RendererError,
+    animation::{ControllerInputs, ParameterId, ParameterValue},
 };
 use game_simulation::{PLAYER_MODEL, PlayerRenderItem};
 use glam::Mat4;
@@ -16,11 +16,6 @@ use crate::render_extraction::RenderExtraction;
 
 const ENTER_SPEED: f32 = 0.15;
 const EXIT_SPEED: f32 = 0.05;
-// Initial tuning against the simulation's default speed, not foot calibration.
-const REFERENCE_SPEED: f64 = 4.0;
-const MIN_WALK_RATE: f64 = 0.5;
-const MAX_WALK_RATE: f64 = 2.0;
-
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct Locomotion {
     moving: bool,
@@ -28,7 +23,7 @@ struct Locomotion {
 }
 
 impl Locomotion {
-    fn evaluate(self, velocity: Velocity) -> Result<(Self, f64), RendererError> {
+    fn evaluate(self, velocity: Velocity) -> Result<(Self, f32), RendererError> {
         if !velocity.x.is_finite() || !velocity.z.is_finite() {
             return Err(RendererError::SceneInstance(
                 "Non-finite horizontal player velocity".into(),
@@ -44,8 +39,9 @@ impl Locomotion {
         };
         // The authored humanoid faces +Z. Retain its last heading at rest.
         let yaw = if moving { x.atan2(z) as f32 } else { self.yaw };
-        let rate = (speed / REFERENCE_SPEED).clamp(MIN_WALK_RATE, MAX_WALK_RATE);
-        Ok((Self { moving, yaw }, rate))
+        // Hysteresis controls heading only; blend weights follow actual speed.
+        let parameter = speed.min(f64::from(HUMANOID_WALK_SPEED)) as f32;
+        Ok((Self { moving, yaw }, parameter))
     }
 
     fn transform(self, world: GlobalTransform) -> Result<GlobalTransform, RendererError> {
@@ -61,8 +57,7 @@ impl Locomotion {
 
 #[derive(Clone, Copy)]
 struct LocomotionParameters {
-    moving: ParameterId,
-    walk: StateId,
+    speed: ParameterId,
 }
 
 /// Separate complete-snapshot scope: static scene reconciliation cannot despawn
@@ -82,13 +77,10 @@ impl PlayerPresentation {
                 PLAYER_MODEL,
                 &models.join("chapter12_humanoid.glb"),
             )?;
-            let moving = machine.parameter_id("is_moving").ok_or_else(|| {
-                RendererError::SceneInstance("Humanoid graph has no movement parameter".into())
+            let speed = machine.parameter_id("speed").ok_or_else(|| {
+                RendererError::SceneInstance("Humanoid graph has no speed parameter".into())
             })?;
-            let walk = machine.state_id("Walk").ok_or_else(|| {
-                RendererError::SceneInstance("Humanoid graph has no Walk state".into())
-            })?;
-            Some(LocomotionParameters { moving, walk })
+            Some(LocomotionParameters { speed })
         } else {
             extraction.register(renderer, PLAYER_MODEL, &models.join("demo_pyramid.glb"))?;
             println!("[Player] GPU skinning unavailable; using rigid player model");
@@ -112,18 +104,18 @@ impl PlayerPresentation {
         for player in players {
             let entity = player.item.entity;
             let previous = self.motion.get(&entity).copied().unwrap_or_default();
-            let (motion, rate) = previous.evaluate(player.velocity)?;
+            let (motion, speed) = previous.evaluate(player.velocity)?;
             let mut item = player.item;
             item.transform = motion.transform(item.transform)?;
             items.push(item);
-            next.push((entity, motion, rate));
+            next.push((entity, motion, speed));
         }
         self.extraction.sync(renderer, &items)?;
         // A full snapshot removes stale generational entity handles, including
         // a player despawned and respawned with the same logical PlayerId.
         self.motion
             .retain(|entity, _| self.extraction.instance(*entity).is_some());
-        for (entity, motion, rate) in next {
+        for (entity, motion, speed) in next {
             if let Some(parameters) = self.parameters {
                 let instance = self.extraction.instance(entity).ok_or_else(|| {
                     RendererError::SceneInstance("Missing extracted player instance".into())
@@ -132,8 +124,7 @@ impl PlayerPresentation {
                     instance,
                     delta,
                     ControllerInputs {
-                        parameters: &[(parameters.moving, ParameterValue::Bool(motion.moving))],
-                        state_speed: Some((parameters.walk, rate)),
+                        parameters: &[(parameters.speed, ParameterValue::Float(speed))],
                         ..ControllerInputs::default()
                     },
                 )?;
@@ -189,15 +180,15 @@ mod tests {
     }
 
     #[test]
-    fn rate_uses_horizontal_magnitude_and_rejects_nonfinite_inputs() {
+    fn blend_parameter_uses_horizontal_magnitude_and_rejects_nonfinite_inputs() {
         let idle = Locomotion::default();
-        let (_, rate) = idle.evaluate(velocity(4.0, 0.0)).unwrap();
-        assert_eq!(rate, 1.0);
+        let (_, speed) = idle.evaluate(velocity(4.0, 0.0)).unwrap();
+        assert_eq!(speed, 4.0);
         let (_, diagonal) = idle
             .evaluate(velocity(4.0 / 2.0_f32.sqrt(), 4.0 / 2.0_f32.sqrt()))
             .unwrap();
-        assert!((diagonal - rate).abs() < 1e-6);
-        let (vertical, rate) = idle
+        assert!((diagonal - speed).abs() < 1e-6);
+        let (vertical, speed) = idle
             .evaluate(Velocity {
                 x: 0.0,
                 y: 99.0,
@@ -205,13 +196,28 @@ mod tests {
             })
             .unwrap();
         assert!(!vertical.moving);
-        assert_eq!(rate, MIN_WALK_RATE);
+        assert_eq!(speed, 0.0);
         assert_eq!(
             idle.evaluate(velocity(f32::MAX, f32::MAX)).unwrap().1,
-            MAX_WALK_RATE
+            HUMANOID_WALK_SPEED
         );
         assert!(idle.evaluate(velocity(f32::NAN, 0.0)).is_err());
         assert!(idle.evaluate(velocity(0.0, f32::INFINITY)).is_err());
+    }
+
+    #[test]
+    fn blend_speed_is_continuous_across_heading_hysteresis() {
+        let initial = Locomotion::default();
+        let (idle, speed) = initial.evaluate(velocity(0.1, 0.0)).unwrap();
+        assert!(!idle.moving);
+        assert_eq!(speed, 0.1);
+        let (walking, speed) = idle.evaluate(velocity(2.0, 0.0)).unwrap();
+        assert!(walking.moving);
+        assert_eq!(speed, 2.0);
+        let (stopped, speed) = walking.evaluate(velocity(0.0, 0.0)).unwrap();
+        assert!(!stopped.moving);
+        assert_eq!(speed, 0.0);
+        assert_eq!(stopped.yaw, walking.yaw);
     }
 
     #[test]

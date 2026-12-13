@@ -1,7 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
 use super::{
-    AnimationError, AnimationPlayer, PlaybackMode, Pose, blend::validate_blend_pair, blend_poses,
+    AnimationError, AnimationPlayer, AnimationSourceRuntime, ParameterValue, Pose,
+    blend::validate_blend_pair, blend_poses,
 };
 
 /// Work performed by a successful candidate evaluation, excluding initial attachment.
@@ -9,6 +10,8 @@ use super::{
 pub(crate) struct AnimationWork {
     pub samples: u64,
     pub blends: u64,
+    pub tree_blends: u64,
+    pub tree_cache_hits: u64,
     pub compatibility_checks: u64,
     pub transitions: u64,
     pub interruptions: u64,
@@ -39,7 +42,7 @@ impl TransitionCurve {
 pub enum PhasePolicy {
     #[default]
     Restart,
-    /// Match the previous target's normalized phase for nonempty loop clips.
+    /// Match the previous target's normalized phase between looping sources.
     /// Once and zero-duration clips fall back to Restart.
     MatchNormalizedPhase,
 }
@@ -66,7 +69,7 @@ impl Default for TransitionConfig {
 
 #[derive(Debug, Clone)]
 enum TransitionSource {
-    Player(AnimationPlayer),
+    Runtime(AnimationSourceRuntime),
     Snapshot(Arc<Pose>),
 }
 
@@ -83,7 +86,7 @@ struct Fade {
 /// integrating with a fallible external consumer such as ModelInstance.
 #[derive(Debug, Clone)]
 pub struct AnimationTransition {
-    target: AnimationPlayer,
+    target: AnimationSourceRuntime,
     fade: Option<Fade>,
     pose: Arc<Pose>,
     speed: f64,
@@ -92,18 +95,22 @@ pub struct AnimationTransition {
 
 impl AnimationTransition {
     pub fn new(player: AnimationPlayer) -> Result<Self, AnimationError> {
-        let pose = player.sample()?;
+        Self::from_source(AnimationSourceRuntime::Clip(player))
+    }
+
+    pub fn from_source(target: AnimationSourceRuntime) -> Result<Self, AnimationError> {
+        let pose = target.sample_shared()?;
         Ok(Self {
-            target: player,
+            target,
             fade: None,
-            pose: Arc::new(pose),
+            pose,
             speed: 1.0,
             paused: false,
         })
     }
 
     /// The logical target, including during a crossfade.
-    pub fn target(&self) -> &AnimationPlayer {
+    pub fn target(&self) -> &AnimationSourceRuntime {
         &self.target
     }
 
@@ -126,10 +133,17 @@ impl AnimationTransition {
             .is_some_and(|fade| matches!(&fade.source, TransitionSource::Snapshot(_)))
     }
 
-    /// Source clock is unavailable for snapshots or completed transitions.
+    /// Clip-only source clock; trees, snapshots and completed fades return None.
     pub fn source_player(&self) -> Option<&AnimationPlayer> {
         match &self.fade.as_ref()?.source {
-            TransitionSource::Player(player) => Some(player),
+            TransitionSource::Runtime(runtime) => runtime.player(),
+            TransitionSource::Snapshot(_) => None,
+        }
+    }
+
+    pub fn source_runtime(&self) -> Option<&AnimationSourceRuntime> {
+        match &self.fade.as_ref()?.source {
+            TransitionSource::Runtime(runtime) => Some(runtime),
             TransitionSource::Snapshot(_) => None,
         }
     }
@@ -180,43 +194,70 @@ impl AnimationTransition {
         target: AnimationPlayer,
         config: TransitionConfig,
     ) -> Result<bool, AnimationError> {
+        self.transition_to_source(AnimationSourceRuntime::Clip(target), config)
+    }
+
+    pub fn transition_to_source(
+        &mut self,
+        target: AnimationSourceRuntime,
+        config: TransitionConfig,
+    ) -> Result<bool, AnimationError> {
         self.transition_to_tracked(target, config, &mut AnimationWork::default())
     }
 
     pub(super) fn transition_to_tracked(
         &mut self,
-        mut target: AnimationPlayer,
+        mut target: AnimationSourceRuntime,
         config: TransitionConfig,
         work: &mut AnimationWork,
     ) -> Result<bool, AnimationError> {
-        if !Arc::ptr_eq(self.pose.skeleton(), target.clip().skeleton()) {
+        if !Arc::ptr_eq(self.pose.skeleton(), target.skeleton()) {
             return Err(AnimationError::SkeletonMismatch);
         }
-        if !config.restart
-            && Arc::ptr_eq(self.target.clip(), target.clip())
-            && self.target.mode() == target.mode()
-        {
-            return Ok(false);
-        }
-        let start = match config.phase {
-            PhasePolicy::MatchNormalizedPhase
-                if self.target.mode() == PlaybackMode::Loop
-                    && target.mode() == PlaybackMode::Loop
-                    && self.target.clip().duration() > 0.0
-                    && target.clip().duration() > 0.0 =>
-            {
-                self.target.time() / self.target.clip().duration() * target.clip().duration()
+        if !config.restart {
+            let redundant = match (&self.target, &target) {
+                (AnimationSourceRuntime::Clip(a), AnimationSourceRuntime::Clip(b)) => {
+                    Arc::ptr_eq(a.clip(), b.clip()) && a.mode() == b.mode()
+                }
+                (
+                    AnimationSourceRuntime::BlendTree1D {
+                        runtime: a,
+                        parameter: pa,
+                    },
+                    AnimationSourceRuntime::BlendTree1D {
+                        runtime: b,
+                        parameter: pb,
+                    },
+                ) => Arc::ptr_eq(a.tree(), b.tree()) && pa == pb && a.parameter() == b.parameter(),
+                _ => false,
+            };
+            if redundant {
+                return Ok(false);
             }
-            _ => 0.0,
+        }
+        let start = if config.phase == PhasePolicy::MatchNormalizedPhase
+            && target.normalized_phase().is_some()
+        {
+            self.target.normalized_phase().unwrap_or(0.0)
+        } else {
+            0.0
         };
-        let target_pose = target.seek(start)?;
-        work.samples += 1;
+        let previous_phase = target.normalized_phase();
+        let target_pose = target.seek_entry(start)?;
+        match &target {
+            AnimationSourceRuntime::Clip(_) => work.samples += 1,
+            AnimationSourceRuntime::BlendTree1D { runtime, .. } => {
+                if previous_phase != Some(runtime.phase()) {
+                    runtime.count_sample(work);
+                }
+            }
+        }
         let interrupted = self.fade.is_some();
         if config.duration.is_zero() {
             // No interpolation: only skeleton identity and target validity matter.
             self.target = target;
             self.fade = None;
-            self.pose = Arc::new(target_pose);
+            self.pose = target_pose;
             work.transitions += 1;
             work.interruptions += u64::from(interrupted);
             return Ok(true);
@@ -227,7 +268,7 @@ impl AnimationTransition {
         let source = if interrupted {
             TransitionSource::Snapshot(Arc::clone(&self.pose))
         } else {
-            TransitionSource::Player(self.target.clone())
+            TransitionSource::Runtime(self.target.clone())
         };
         self.target = target;
         self.fade = Some(Fade {
@@ -245,12 +286,21 @@ impl AnimationTransition {
     /// contributes: the obsolete source is not sampled. During an active fade
     /// both sampled poses and the blend must validate before clocks are committed.
     pub fn advance(&mut self, delta: Duration) -> Result<&Pose, AnimationError> {
-        self.advance_tracked(delta, &mut AnimationWork::default())
+        self.advance_tracked(delta, None, &mut AnimationWork::default())
+    }
+
+    pub fn advance_with_parameters(
+        &mut self,
+        delta: Duration,
+        values: &[ParameterValue],
+    ) -> Result<&Pose, AnimationError> {
+        self.advance_tracked(delta, Some(values), &mut AnimationWork::default())
     }
 
     pub(super) fn advance_tracked(
         &mut self,
         delta: Duration,
+        values: Option<&[ParameterValue]>,
         work: &mut AnimationWork,
     ) -> Result<&Pose, AnimationError> {
         if self.paused || self.speed == 0.0 || delta.is_zero() {
@@ -264,15 +314,13 @@ impl AnimationTransition {
             return Ok(&self.pose);
         }
 
-        let next = self.target.next_time(step)?;
-        // Without a fade, the cached pose is exactly the sample of this clock.
-        // This covers frozen individual clocks, finished Once and empty cycles.
-        if self.fade.is_none() && next == self.target.time() {
-            return Ok(&self.pose);
-        }
         let mut target = self.target.clone();
-        let target_pose = target.seek(next)?;
-        work.samples += 1;
+        let target_pose = target.advance_transition(step, values, self.fade.is_some(), work)?;
+        let Some(target_pose) = target_pose else {
+            // A clamped parameter may change without changing the pose.
+            self.target = target;
+            return Ok(&self.pose);
+        };
         let mut fade = self.fade.clone();
         let pose = if let Some(active) = &mut fade {
             active.elapsed = (active.elapsed + step).min(active.duration);
@@ -285,13 +333,14 @@ impl AnimationTransition {
                 work.blends += 1;
                 work.compatibility_checks += 1;
                 match &mut active.source {
-                    TransitionSource::Player(player) => {
-                        let source_pose = player.advance_seconds(step)?;
-                        work.samples += 1;
-                        blend_poses(&source_pose, &target_pose, weight)?
+                    TransitionSource::Runtime(runtime) => {
+                        let source_pose = runtime
+                            .advance_transition(step, None, true, work)?
+                            .expect("Forced sampling always returns a pose");
+                        Arc::new(blend_poses(&source_pose, &target_pose, weight)?)
                     }
                     TransitionSource::Snapshot(snapshot) => {
-                        blend_poses(snapshot, &target_pose, weight)?
+                        Arc::new(blend_poses(snapshot, &target_pose, weight)?)
                     }
                 }
             }
@@ -300,7 +349,7 @@ impl AnimationTransition {
         };
         self.target = target;
         self.fade = fade;
-        self.pose = Arc::new(pose);
+        self.pose = pose;
         Ok(&self.pose)
     }
 }

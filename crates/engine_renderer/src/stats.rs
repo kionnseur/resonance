@@ -264,6 +264,10 @@ pub struct AnimationStats {
     pub samples: u64,
     /// Calls to the blend function, including rounded endpoint weights.
     pub blends: u64,
+    /// Blends inside a tree, included in blends.
+    pub tree_blends: u64,
+    /// Tree advances that reuse the exact cached pose (including during fades).
+    pub tree_cache_hits: u64,
     pub compatibility_checks: u64,
     pub transitions: u64,
     pub interruptions: u64,
@@ -281,6 +285,8 @@ impl AnimationStats {
             self.pose_reuses += u64::from(!changed);
             self.samples += work.samples;
             self.blends += work.blends;
+            self.tree_blends += work.tree_blends;
+            self.tree_cache_hits += work.tree_cache_hits;
             self.compatibility_checks += work.compatibility_checks;
             self.transitions += work.transitions;
             self.interruptions += work.interruptions;
@@ -524,6 +530,8 @@ mod tests {
                 AnimationWork {
                     samples: 3,
                     blends: 1,
+                    tree_blends: 1,
+                    tree_cache_hits: 2,
                     compatibility_checks: 2,
                     transitions: 1,
                     ..Default::default()
@@ -543,6 +551,8 @@ mod tests {
         assert_eq!(animation.pose_reuses, 1);
         assert_eq!(animation.samples, 3);
         assert_eq!(animation.blends, 1);
+        assert_eq!(animation.tree_blends, 1);
+        assert_eq!(animation.tree_cache_hits, 2);
         assert_eq!(animation.compatibility_checks, 2);
         assert_eq!(animation.transitions, 1);
         assert_eq!(animation.cpu_time, DT * 3);

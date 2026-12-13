@@ -46,7 +46,9 @@ mod texture;
 mod transform;
 mod uniform;
 
-pub use animation_demo::{AnimationDemo, humanoid_machine};
+pub use animation_demo::{
+    AnimationDemo, HUMANOID_WALK_SPEED, humanoid_locomotion_machine, humanoid_machine,
+};
 pub use error::{RendererError, TextureError};
 pub use frustum::{Frustum, Plane, Visibility};
 pub use gltf_animation::load_gltf_animation;

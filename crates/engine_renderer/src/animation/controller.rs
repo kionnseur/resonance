@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use super::{
     AnimationError, AnimationTransition, AnimationWork, Condition, ParameterId, ParameterValue,
-    Pose, StateId, StateMachine,
+    PhasePolicy, Pose, StateId, StateMachine,
 };
 
 /// Input batch for one instance update. All writes are evaluated on a candidate
@@ -54,12 +54,14 @@ pub struct AnimationController {
 impl AnimationController {
     pub fn new(machine: Arc<StateMachine>) -> Result<Self, AnimationError> {
         let state = machine.initial();
-        let animation = AnimationTransition::new(machine.states()[state.0].player()?)?;
-        let parameters = machine
+        let parameters: Vec<_> = machine
             .parameters()
             .iter()
             .map(|parameter| parameter.default)
             .collect();
+        let animation = AnimationTransition::from_source(
+            machine.states()[state.0].instantiate_entry(&parameters, 0.0)?,
+        )?;
         Ok(Self {
             machine,
             parameters,
@@ -177,7 +179,17 @@ impl AnimationController {
             self.active_priority,
         ) {
             let edge = &self.machine.transitions()[index];
-            let target = self.machine.states()[edge.to.0].player()?;
+            let phase = if edge.config.phase == PhasePolicy::MatchNormalizedPhase {
+                self.animation.target().normalized_phase().unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let target =
+                self.machine.states()[edge.to.0].instantiate_entry(&self.parameters, phase)?;
+            // Count the initial tree evaluation performed by instantiate_entry.
+            if let Some(runtime) = target.tree_runtime() {
+                runtime.count_sample(&mut work);
+            }
             let mut config = edge.config;
             // Different logical states may intentionally share a clip/mode.
             // Every validated edge is an explicit state entry, so it must not
@@ -198,7 +210,8 @@ impl AnimationController {
         {
             self.animation.set_target_speed(speed)?;
         }
-        self.animation.advance_tracked(delta, &mut work)?;
+        self.animation
+            .advance_tracked(delta, Some(&self.parameters), &mut work)?;
         if !self.animation.is_transitioning() {
             self.active_priority = None;
         }
