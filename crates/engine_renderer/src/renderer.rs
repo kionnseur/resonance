@@ -360,6 +360,18 @@ impl Renderer {
         self.register_model(Arc::new(model))
     }
 
+    /// Load a self-contained document GLB without resolving external URIs or
+    /// reusing path-keyed resources from another revision.
+    pub fn load_document_model(&mut self, path: &Path) -> Result<ModelId, RendererError> {
+        let model = crate::gltf_import::load_document(
+            &self.device,
+            &self.queue,
+            &self.material_layout,
+            path,
+        )?;
+        self.register_model(Arc::new(model))
+    }
+
     /// Register the built-in procedural composite used by the performance demo.
     pub fn load_performance_model(&mut self) -> Result<ModelId, RendererError> {
         let model = crate::demo_scene::create_performance_model(

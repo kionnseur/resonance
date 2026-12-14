@@ -27,6 +27,8 @@ pub fn map_key(code: KeyCode) -> Option<Key> {
         KeyCode::KeyY => Key::Y,
         KeyCode::F6 => Key::F6,
         KeyCode::F7 => Key::F7,
+        KeyCode::F8 => Key::F8,
+        KeyCode::F9 => Key::F9,
         KeyCode::KeyE => Key::E,
         KeyCode::KeyF => Key::F,
         KeyCode::KeyP => Key::P,
@@ -74,6 +76,8 @@ mod tests {
             (KeyCode::KeyY, Key::Y),
             (KeyCode::F6, Key::F6),
             (KeyCode::F7, Key::F7),
+            (KeyCode::F8, Key::F8),
+            (KeyCode::F9, Key::F9),
         ] {
             assert_eq!(map_key(physical), Some(logical));
         }

@@ -43,6 +43,8 @@ mod tests {
             Key::Y,
             Key::F6,
             Key::F7,
+            Key::F8,
+            Key::F9,
         ] {
             input.press(key);
         }

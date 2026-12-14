@@ -52,6 +52,7 @@ pub use animation_demo::{
 pub use error::{RendererError, TextureError};
 pub use frustum::{Frustum, Plane, Visibility};
 pub use gltf_animation::load_gltf_animation;
+pub use gltf_import::MAX_DOCUMENT_GLB_BYTES;
 pub use model::{ModelId, ModelInstanceId, ModelNode};
 pub use outcome::RenderOutcome;
 pub use renderer::Renderer;

@@ -25,6 +25,8 @@ pub enum Key {
     Y,
     F6,
     F7,
+    F8,
+    F9,
 
     Space,
     Escape,

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "assets": [
+    {
+      "id": "16a00000-0000-4000-8000-000000000064",
+      "kind": "model",
+      "path": "assets/models/ch16_room_block.glb"
+    },
+    {
+      "id": "16a00000-0000-4000-8000-000000000065",
+      "kind": "model",
+      "path": "assets/models/demo_composite.glb"
+    }
+  ]
+}

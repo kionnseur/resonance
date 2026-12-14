@@ -1,4 +1,22 @@
 //! Scene ownership is independent of spatial parenting and GPU resources.
+pub mod codec;
+#[cfg(test)]
+mod codec_tests;
+pub mod document;
+pub mod identity;
+pub mod instantiate;
+
+#[cfg(test)]
+mod instantiate_tests;
+pub mod manifest;
+pub mod validation;
+
+#[cfg(test)]
+mod validation_tests;
+
+#[cfg(test)]
+mod document_tests;
+
 use std::{
     collections::{BTreeMap, HashSet},
     error::Error,

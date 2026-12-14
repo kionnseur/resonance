@@ -116,6 +116,57 @@ impl ResonanceGame {
         }
     }
 
+    fn update_document_room(&mut self, input: &InputState) {
+        if self.input_context != InputContext::Exploration {
+            return;
+        }
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        if input.just_pressed(Key::F8) {
+            let root = match std::env::current_dir() {
+                Ok(root) => root,
+                Err(error) => {
+                    eprintln!("[Document room] Cannot resolve project root: {error}");
+                    return;
+                }
+            };
+            let result = crate::document_room::read_room(&root).and_then(|plan| {
+                self.extraction.replace_document_room(
+                    renderer,
+                    &mut self.simulation,
+                    &root,
+                    &plan,
+                )?;
+                println!(
+                    "[Document room] Loaded {} ({} objects)",
+                    plan.name(),
+                    plan.entities().len()
+                );
+                for (id, _, global) in self.simulation.document_spawns() {
+                    println!("[Document room] Spawn {id}: {:?}", global.translation());
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                eprintln!("[Document room] {error}; previous room preserved");
+            }
+        } else if input.just_pressed(Key::F9)
+            && let Some(scene) = self
+                .simulation
+                .loaded_document()
+                .map(|loaded| loaded.scene())
+        {
+            match self.simulation.unload_scene(scene) {
+                Ok(count) => {
+                    self.extraction.clear_document_resources(renderer);
+                    println!("[Document room] Unloaded {count} objects");
+                }
+                Err(error) => eprintln!("[Document room] {error}; room preserved"),
+            }
+        }
+    }
+
     fn update_performance_demo(&mut self, input: &InputState) {
         if self.input_context != InputContext::Exploration {
             return;
@@ -732,11 +783,13 @@ impl Application for ResonanceGame {
         println!("[Culling demo] C: load/unload stress scene | V: cycle culling mode");
         println!("[Batching demo] B: toggle reference/instanced rendering");
         println!("[Demo] Enter: load/unload | E: detach/attach | F: spawn/despawn satellite");
+        println!("[Document room] F8: load/reload from project directory | F9: unload");
     }
 
     fn on_fixed_update(&mut self, dt: Duration, input: &InputState) {
         self.update_input_context(input);
         self.update_demo(input);
+        self.update_document_room(input);
         self.update_performance_demo(input);
         self.update_shadow_demo(input);
         self.update_animation_demo(dt, input);

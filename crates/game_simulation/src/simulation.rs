@@ -1,11 +1,17 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use engine_core::ecs::{Entity, Schedule, World};
+use engine_core::scene::document::SpawnDocument;
+use engine_core::scene::identity::{AssetId, StableId};
+use engine_core::scene::instantiate::{InstantiationError, LoadedDocument, replace_scene};
+use engine_core::scene::validation::ValidatedScenePlan;
 use engine_core::scene::{SceneId, SceneRegistry};
 
 use crate::demo;
-use engine_core::representation::{ModelAppearance, RenderItem, extract_render_items};
+use engine_core::representation::{
+    ModelAppearance, ModelAssetId, RenderItem, extract_render_items,
+};
 use engine_core::spatial::PropagationStats;
 use engine_core::spatial::{
     GlobalTransform, HierarchyError, LocalTransform, Position, TransformPropagation, Velocity,
@@ -30,6 +36,7 @@ pub struct GameSimulation {
     schedule: Schedule,
     propagation: TransformPropagation,
     scenes: SceneRegistry,
+    loaded_document: Option<LoadedDocument>,
     propagation_stats: PropagationStats,
 
     players: HashMap<PlayerId, Entity>,
@@ -59,6 +66,7 @@ impl GameSimulation {
             schedule,
             propagation: TransformPropagation::new(),
             scenes: SceneRegistry::new(),
+            loaded_document: None,
             propagation_stats: PropagationStats::default(),
             players: HashMap::new(),
             config,
@@ -220,10 +228,42 @@ impl GameSimulation {
         self.propagation_stats
     }
 
+    /// Replace the managed document scene without affecting players or demo scenes.
+    pub fn load_document_scene(
+        &mut self,
+        plan: &ValidatedScenePlan,
+        bindings: &BTreeMap<AssetId, ModelAssetId>,
+    ) -> Result<SceneId, InstantiationError> {
+        let previous = self.loaded_document.as_ref().map(LoadedDocument::scene);
+        let loaded = replace_scene(&mut self.world, &mut self.scenes, previous, plan, bindings)?;
+        let scene = loaded.scene();
+        self.loaded_document = Some(loaded);
+        Ok(scene)
+    }
+
+    pub fn loaded_document(&self) -> Option<&LoadedDocument> {
+        self.loaded_document.as_ref()
+    }
+
+    pub fn document_spawns(&self) -> Vec<(StableId, SpawnDocument, GlobalTransform)> {
+        self.loaded_document
+            .as_ref()
+            .map_or_else(Vec::new, |loaded| loaded.spawns(&self.world))
+    }
+
     pub fn unload_scene(&mut self, scene: SceneId) -> Result<usize, SimulationError> {
-        self.scenes
+        let count = self
+            .scenes
             .unload(&mut self.world, scene)
-            .map_err(SimulationError::Scene)
+            .map_err(SimulationError::Scene)?;
+        if self
+            .loaded_document
+            .as_ref()
+            .is_some_and(|loaded| loaded.scene() == scene)
+        {
+            self.loaded_document = None;
+        }
+        Ok(count)
     }
 
     pub fn scenes(&self) -> &SceneRegistry {

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{collections::HashMap, fs::File, io::Read, path::Path, sync::Arc};
 
 use crate::model::{Model, ModelPrimitive};
 
@@ -15,6 +15,11 @@ use gltf::texture::{MagFilter, MinFilter, WrappingMode};
 use wgpu::{AddressMode, FilterMode, MipmapFilterMode};
 
 type ImportedPrimitive = (Arc<LodChain>, Arc<MaterialBinding>);
+type ImportedDocument = (
+    gltf::Document,
+    Vec<gltf::buffer::Data>,
+    Vec<gltf::image::Data>,
+);
 
 pub(crate) fn invalid(message: impl std::fmt::Display) -> RendererError {
     RendererError::ModelImport(message.to_string())
@@ -180,6 +185,121 @@ pub(crate) fn load(
 ) -> Result<Model, RendererError> {
     let path = path.canonicalize().map_err(invalid)?;
     let (document, buffers, images) = gltf::import(&path).map_err(invalid)?;
+    build_model(
+        device,
+        queue,
+        layout,
+        cache,
+        &path,
+        (document, buffers, images),
+    )
+}
+
+// Document assets are local, self-contained GLBs. Read and validate a single
+// byte snapshot before decoding; no URI can trigger filesystem access.
+pub const MAX_DOCUMENT_GLB_BYTES: u64 = 64 * 1024 * 1024;
+
+fn document_glb(bytes: &[u8]) -> Result<gltf::Gltf, RendererError> {
+    if bytes.len() as u64 > MAX_DOCUMENT_GLB_BYTES {
+        return Err(invalid("Document GLB exceeds 64 MiB"));
+    }
+    if bytes.len() < 12 || !bytes.starts_with(b"glTF") {
+        return Err(invalid("Expected a binary GLB document asset"));
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().expect("checked header length"));
+    let length = u32::from_le_bytes(bytes[8..12].try_into().expect("checked header length"));
+    if version != 2 || length as usize != bytes.len() {
+        return Err(invalid("Invalid GLB version or declared length"));
+    }
+    let mut remaining = &bytes[12..];
+    while !remaining.is_empty() {
+        if remaining.len() < 8 {
+            return Err(invalid("Truncated GLB chunk header"));
+        }
+        let size =
+            u32::from_le_bytes(remaining[..4].try_into().expect("checked chunk header")) as usize;
+        if !size.is_multiple_of(4) || size > remaining.len() - 8 {
+            return Err(invalid("Invalid GLB chunk length"));
+        }
+        remaining = &remaining[8 + size..];
+    }
+    let gltf = gltf::Gltf::from_slice(bytes).map_err(invalid)?;
+    if gltf
+        .document
+        .buffers()
+        .any(|buffer| matches!(buffer.source(), gltf::buffer::Source::Uri(_)))
+        || gltf
+            .document
+            .images()
+            .any(|image| matches!(image.source(), gltf::image::Source::Uri { .. }))
+    {
+        return Err(invalid(
+            "Document GLB must not contain buffer or image URIs",
+        ));
+    }
+    let blob = gltf
+        .blob
+        .as_ref()
+        .ok_or_else(|| invalid("Missing GLB binary chunk"))?;
+    // gltf's image importer slices buffer views directly. Check their ranges
+    // against the declared buffer and actual binary payload before decoding.
+    let mut buffers = gltf.document.buffers();
+    let buffer = buffers
+        .next()
+        .ok_or_else(|| invalid("Missing GLB buffer"))?;
+    if buffers.next().is_some() || buffer.length() > blob.len() {
+        return Err(invalid("Invalid GLB buffer length or count"));
+    }
+    for view in gltf.document.views() {
+        if view
+            .offset()
+            .checked_add(view.length())
+            .is_none_or(|end| end > buffer.length())
+        {
+            return Err(invalid("GLB buffer view outside declared buffer"));
+        }
+    }
+    Ok(gltf)
+}
+
+pub(crate) fn load_document(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    path: &Path,
+) -> Result<Model, RendererError> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(invalid)?
+        .take(MAX_DOCUMENT_GLB_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(invalid)?;
+    if bytes.len() as u64 > MAX_DOCUMENT_GLB_BYTES {
+        return Err(invalid("Document GLB exceeds 64 MiB"));
+    }
+    let imported = import_document_bytes(&bytes)?;
+    // Do not reuse path-keyed resources from a previous file revision. The
+    // model/material Arcs keep this transaction's GPU resources alive.
+    let mut cache = ResourceCache::new();
+    build_model(device, queue, layout, &mut cache, path, imported)
+}
+
+fn import_document_bytes(bytes: &[u8]) -> Result<ImportedDocument, RendererError> {
+    let gltf::Gltf { document, blob } = document_glb(bytes)?;
+    let buffers = gltf::import_buffers(&document, None, blob).map_err(invalid)?;
+    let images = gltf::import_images(&document, None, &buffers).map_err(invalid)?;
+    Ok((document, buffers, images))
+}
+
+fn build_model(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    cache: &mut ResourceCache,
+    path: &Path,
+    imported: ImportedDocument,
+) -> Result<Model, RendererError> {
+    let (document, buffers, images) = imported;
     let decoded = crate::gltf_animation::decode_scene(&document, &buffers)?;
     let meshes: Vec<_> = document.meshes().collect();
     let mut mesh_resources: HashMap<usize, Vec<ImportedPrimitive>> = HashMap::new();
@@ -225,7 +345,7 @@ pub(crate) fn load(
                         let image =
                             rgba(images.get(index).ok_or_else(|| invalid("Missing image"))?)?;
                         (
-                            cache.imported_texture(device, queue, &path, index, &image)?,
+                            cache.imported_texture(device, queue, path, index, &image)?,
                             sampler_config(texture.sampler()),
                         )
                     } else {
@@ -240,7 +360,7 @@ pub(crate) fn load(
                         Arc::new(crate::mesh::Mesh::from_data(device, data).map_err(invalid)?)
                     } else {
                         cache
-                            .imported_mesh(device, &path, mesh.index(), primitive.index(), data)
+                            .imported_mesh(device, path, mesh.index(), primitive.index(), data)
                             .map_err(invalid)?
                     };
                     resources.push((Arc::new(LodChain::single(gpu)), binding));
@@ -263,6 +383,130 @@ pub(crate) fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn make_glb(json: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut json = json.to_vec();
+        json.resize(json.len().next_multiple_of(4), b' ');
+        let mut bin = payload.to_vec();
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        let length = 28 + json.len() + bin.len();
+        let mut bytes = b"glTF".to_vec();
+        bytes.extend(2_u32.to_le_bytes());
+        bytes.extend(u32::try_from(length).unwrap().to_le_bytes());
+        bytes.extend(u32::try_from(json.len()).unwrap().to_le_bytes());
+        bytes.extend(b"JSON");
+        bytes.extend(json);
+        bytes.extend(u32::try_from(bin.len()).unwrap().to_le_bytes());
+        bytes.extend(b"BIN\0");
+        bytes.extend(bin);
+        bytes
+    }
+
+    #[test]
+    fn document_glb_rejects_all_uri_sources() {
+        for json in [
+            br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4,"uri":"../outside.bin"}]}"#.as_slice(),
+            br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4}],"images":[{"uri":"../outside.png"}]}"#.as_slice(),
+            br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4,"uri":"data:application/octet-stream;base64,AAAAAA=="}]}"#.as_slice(),
+        ] {
+            let result = document_glb(&make_glb(json, &[0; 4]));
+            assert!(matches!(result, Err(RendererError::ModelImport(message)) if message.contains("URIs")));
+        }
+        assert!(document_glb(br#"{"asset":{"version":"2.0"}}"#).is_err());
+    }
+
+    #[test]
+    fn document_glb_rejects_out_of_range_buffer_view() {
+        let mut malformed = b"glTF".to_vec();
+        malformed.extend(2_u32.to_le_bytes());
+        malformed.extend(0_u32.to_le_bytes());
+        assert!(document_glb(&malformed).is_err());
+        let json = br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":8}]}"#;
+        assert!(document_glb(&make_glb(json, &[0; 4])).is_err());
+    }
+
+    #[test]
+    fn every_truncated_room_glb_is_rejected() {
+        let bytes = include_bytes!("../../../assets/models/ch16_room_block.glb");
+        for end in 0..bytes.len() {
+            assert!(document_glb(&bytes[..end]).is_err(), "prefix length {end}");
+        }
+        assert!(document_glb(bytes).is_ok());
+    }
+
+    #[test]
+    fn real_room_assets_decode_without_gpu() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/models");
+        for (name, primitive_count) in [("ch16_room_block.glb", 1), ("demo_composite.glb", 3)] {
+            let bytes = std::fs::read(root.join(name)).unwrap();
+            let (document, buffers, _) = import_document_bytes(&bytes).unwrap();
+            let decoded = crate::gltf_animation::decode_scene(&document, &buffers).unwrap();
+            assert_eq!(decoded.animation.primitives().len(), primitive_count);
+            assert!(!decoded.animation.has_skinning());
+            if name == "ch16_room_block.glb" {
+                let mesh = &decoded.meshes[&(0, 0)];
+                assert_eq!(mesh.vertices().len(), 24);
+                assert!(
+                    matches!(mesh.indices(), crate::mesh_data::MeshIndices::U16(indices) if indices.len() == 36)
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Requires a compatible GPU adapter"]
+    fn document_glb_upload_and_room_floor_instance() {
+        use crate::{material::MaterialBinding, model::ModelInstance, uniform::TransformBinding};
+        use glam::{Mat4, Quat, Vec3};
+        pollster::block_on(async {
+            let (device, queue) = crate::gpu_resource_tests::create_test_device().await;
+            let material = MaterialBinding::create_layout(&device);
+            let transform = TransformBinding::create_layout(&device);
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/models");
+            for _ in 0..8 {
+                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let block = Arc::new(
+                    load_document(
+                        &device,
+                        &queue,
+                        &material,
+                        &root.join("ch16_room_block.glb"),
+                    )
+                    .unwrap(),
+                );
+                let composite = Arc::new(
+                    load_document(&device, &queue, &material, &root.join("demo_composite.glb"))
+                        .unwrap(),
+                );
+                let floor = ModelInstance::new(
+                    &device,
+                    &transform,
+                    block,
+                    Mat4::from_scale_rotation_translation(
+                        Vec3::new(8.0, 0.2, 8.0),
+                        Quat::IDENTITY,
+                        Vec3::new(0.0, -0.1, -7.0),
+                    ),
+                )
+                .unwrap();
+                let ornament =
+                    ModelInstance::new(&device, &transform, composite, Mat4::IDENTITY).unwrap();
+                let bounds = floor.world_aabb().unwrap();
+                for (actual, expected) in bounds.min.into_iter().zip([-4.0, -0.2, -11.0]) {
+                    assert!((actual - expected).abs() < 1e-5);
+                }
+                for (actual, expected) in bounds.max.into_iter().zip([4.0, 0.0, -3.0]) {
+                    assert!((actual - expected).abs() < 1e-5);
+                }
+                for object in floor.objects().iter().chain(ornament.objects()) {
+                    object.update_uniform(&queue, Mat4::IDENTITY);
+                }
+                queue.submit([]);
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                assert!(scope.pop().await.is_none());
+            }
+        });
+    }
 
     #[test]
     fn pyramid_decodes_without_gpu() {

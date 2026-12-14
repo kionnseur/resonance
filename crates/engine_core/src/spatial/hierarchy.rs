@@ -13,6 +13,11 @@ use super::{GlobalTransform, LocalTransform, TransformError};
 pub struct Parent(Entity);
 
 impl Parent {
+    /// Only for edges proven valid by the immutable scene compiler.
+    pub(crate) fn from_validated_plan(entity: Entity) -> Self {
+        Self(entity)
+    }
+
     pub fn entity(self) -> Entity {
         self.0
     }
